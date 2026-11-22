@@ -72,6 +72,12 @@ def summary(results):
         values = [v for v in values if v is not None]
         return statistics.median(values) if values else None
 
+    def tokens(record):
+        if record.get("total_tokens") is not None:
+            return record["total_tokens"]
+        usage = record.get("usage") or {}
+        return sum(usage.get(k, 0) for k in (*INPUT_KINDS, "output_tokens"))
+
     return {
         "passed": sum(r["passed"] for r in results),
         "runs": len(results),
@@ -82,6 +88,8 @@ def summary(results):
         "total_cost": None if any(r["cost_usd"] is None for r in results) else sum(r["cost_usd"] for r in results),
         "cache_read": sum(r.get("usage", {}).get("cache_read_input_tokens", 0) for r in results),
         "input": sum(sum(r.get("usage", {}).get(k, 0) for k in INPUT_KINDS) for r in results),
+        "mean_tokens": round(sum(tokens(r) for r in results) / len(results)) if results else 0,
+        "unverified_stops": sum(1 for r in results if r.get("unverified_stop", False)),
         "seconds": middle([r["seconds"] for r in results]),
     }
 
@@ -92,7 +100,8 @@ def describe(s):
     return (f"{s['passed']}/{s['runs']} passed, {s['unintended']} with unintended changes, "
             f"{s['argument_errors']} tool argument errors, "
             f"median {dollars(s['cost'])} and {s['seconds']}s, {cached} of input read from cache, "
-            f"{dollars(s['total_cost'])} in all")
+            f"{dollars(s['total_cost'])} in all, "
+            f"{s['mean_tokens']} mean tokens, {s['unverified_stops']} unverified stops")
 
 
 def compare(path_a, path_b, out=print):
