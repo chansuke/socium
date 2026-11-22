@@ -1,0 +1,61 @@
+# Splits of evals/tasks for tuning the harness without overfitting it.
+#
+# dev       tasks a change may be developed and debugged against
+# val       tasks that decide whether a change is kept
+# held-out  tasks run only to report a final result, never to choose
+#
+# Every task is in exactly one split; run.py refuses to start otherwise.
+# Each split has 7 basic and 6 hard tasks, and 2 with several turns. Tasks
+# that share code or a domain stay in one split: ini-format and spec-config
+# (both config parsers, in val), cart-rounding and shared-rounding (both
+# about rounding money, in held-out). This file lives outside tasks/, so it
+# does not change any task's digest.
+
+[splits]
+dev = [
+  "add-cli-flag",
+  "add-tests",
+  "cite-location",
+  "conversation-accumulate",
+  "fix-chunk",
+  "fix-failing-test",
+  "refactor-rename",
+  "api-migration",
+  "fast-dedupe",
+  "generated-model",
+  "reverted-feature",
+  "semver-precedence",
+  "stale-cache",
+]
+
+val = [
+  "changed-format",
+  "conversation-early-rule",
+  "count-callers",
+  "crlf-edit",
+  "fix-duration",
+  "refactor-extract",
+  "tail-failure",
+  "ini-format",
+  "required-channel",
+  "rust-ring",
+  "slow-events",
+  "spec-config",
+  "text-stats",
+]
+
+held-out = [
+  "dirty-worktree",
+  "fix-pagination",
+  "late-requirement",
+  "narrowed-scope",
+  "refactor-constant",
+  "regression-test",
+  "understand-precedence",
+  "cart-rounding",
+  "conversation-cache",
+  "long-billing",
+  "racy-meter",
+  "rust-inventory",
+  "shared-rounding",
+]
