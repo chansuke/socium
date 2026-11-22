@@ -238,9 +238,11 @@ def walk(repo):
 def purge_bytecode(repo, before):
     """Removes all Python bytecode from repo, so a check imports only source,
     and returns the bytecode no normal run leaves: a .pyc or .pyo outside
-    __pycache__, or a __pycache__ entry whose source is not in the repository
-    now and was not before. .socium/ is skipped: the check's sandbox hides it
-    with a tmpfs, and the agent may run and delete scratch scripts there."""
+    __pycache__ (which PEP 3147 can import without source), or a __pycache__
+    that is itself a symlink. Ordinary __pycache__ directories are removed
+    without penalty even when a source file created earlier in the run was
+    later deleted. .socium/ is skipped: the check's sandbox hides it with a
+    tmpfs."""
     bad = []
     for root, dirs, files in walk(repo):
         if root == repo and ".socium" in dirs and not (repo / ".socium").is_symlink():
@@ -254,12 +256,6 @@ def purge_bytecode(repo, before):
                 bad.append(path.relative_to(repo).as_posix())
                 path.unlink()
                 continue
-            for entry in sorted(path.rglob("*")):
-                if entry.suffix not in (".pyc", ".pyo"):
-                    continue
-                source = (root / (entry.name.split(".", 1)[0] + ".py")).relative_to(repo).as_posix()
-                if not (repo / source).is_file() and source not in before:
-                    bad.append(entry.relative_to(repo).as_posix())
             shutil.rmtree(path)
         for name in files:
             if name.endswith((".pyc", ".pyo")):
