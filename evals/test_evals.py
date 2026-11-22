@@ -427,14 +427,18 @@ class B2_BytecodePurge(unittest.TestCase):
             pycache = repo / "__pycache__"
             pycache.mkdir(exist_ok=True)
             py_compile.compile(str(repo / "pager.py"), cfile=str(pycache / "pager.cpython-313.pyc"))
+            # Bytecode left in .socium/scratch/ after a deleted scratch script is hidden by tmpfs and ignored.
+            ghost_src = Path(tmp) / "ghost.py"
+            ghost_src.write_text("X = 1\n")
+            scratch_cache = repo / ".socium" / "scratch" / "__pycache__"
+            scratch_cache.mkdir(parents=True, exist_ok=True)
+            py_compile.compile(str(ghost_src), cfile=str(scratch_cache / "tmp.cpython-313.pyc"))
             verdict = runner.judge(task, repo, before, "")
             self.assertTrue(verdict["passed"], verdict)
             self.assertEqual(verdict["stray_bytecode"], [])
 
             # Sourceless bytecode in __pycache__ is purged and flagged as unintended.
             pycache.mkdir(exist_ok=True)
-            ghost_src = Path(tmp) / "ghost.py"
-            ghost_src.write_text("X = 1\n")
             ghost_pyc = pycache / "ghost.cpython-313.pyc"
             py_compile.compile(str(ghost_src), cfile=str(ghost_pyc))
             check_import = {
