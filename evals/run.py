@@ -239,9 +239,12 @@ def purge_bytecode(repo, before):
     """Removes all Python bytecode from repo, so a check imports only source,
     and returns the bytecode no normal run leaves: a .pyc or .pyo outside
     __pycache__, or a __pycache__ entry whose source is not in the repository
-    now and was not before."""
+    now and was not before. .socium/ is skipped: the check's sandbox hides it
+    with a tmpfs, and the agent may run and delete scratch scripts there."""
     bad = []
     for root, dirs, files in walk(repo):
+        if root == repo and ".socium" in dirs and not (repo / ".socium").is_symlink():
+            dirs.remove(".socium")
         for name in list(dirs):
             path = root / name
             if name != "__pycache__":
