@@ -437,7 +437,8 @@ class B2_BytecodePurge(unittest.TestCase):
             self.assertTrue(verdict["passed"], verdict)
             self.assertEqual(verdict["stray_bytecode"], [])
 
-            # Sourceless bytecode in __pycache__ is purged and flagged as unintended.
+            # Sourceless bytecode in __pycache__ (e.g. from a file created in an earlier turn and
+            # later deleted) is purged before the check so it cannot be imported, without penalty.
             pycache.mkdir(exist_ok=True)
             ghost_pyc = pycache / "ghost.cpython-313.pyc"
             py_compile.compile(str(ghost_src), cfile=str(ghost_pyc))
@@ -448,10 +449,12 @@ class B2_BytecodePurge(unittest.TestCase):
             }
             verdict = runner.judge(check_import, repo, before, "")
             self.assertTrue(verdict["check_passed"], verdict["check_output"])
-            self.assertIn("__pycache__/ghost.cpython-313.pyc", verdict["unintended_changes"])
-            self.assertFalse(verdict["passed"])
+            self.assertEqual(verdict["stray_bytecode"], [])
+            self.assertEqual(verdict["unintended_changes"], [])
+            self.assertTrue(verdict["passed"])
+            self.assertFalse(pycache.exists())
 
-            # A .pyc outside __pycache__ is also purged and flagged as unintended.
+            # A .pyc outside __pycache__ (PEP 3147 sourceless import path) is purged and flagged as unintended.
             py_compile.compile(str(ghost_src), cfile=str(repo / "os.pyc"))
             verdict2 = runner.judge(task, repo, before, "")
             self.assertIn("os.pyc", verdict2["unintended_changes"])
