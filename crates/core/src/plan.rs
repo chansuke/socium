@@ -269,7 +269,9 @@ impl PlanUpdate {
     /// duplicate IDs and an empty or oversized batch are refused here.
     pub(crate) fn parse(input: &Value) -> Result<Self, PlanError> {
         let raw: RawUpdate = serde_json::from_value(input.clone()).map_err(|err| {
-            PlanError::Input(format!("The input does not fit update_plan: {err}"))
+            PlanError::Input(format!(
+                "The input does not fit update_plan: {err} (status: pending|active|blocked|done|dropped, not in_progress; done: [completed, total] integers, not boolean; title <= 100 chars; include note on status/done/parent/weight changes)"
+            ))
         })?;
         let goal = raw
             .goal
@@ -1330,6 +1332,27 @@ pub(crate) mod tests {
         ] {
             let err = apply(None, input).err().unwrap().to_string();
             assert!(err.contains(expected), "{err}");
+            assert!(err.ends_with("Nothing was changed."), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_type_and_variant_errors_include_actionable_fix_hints() {
+        for bad in [
+            json!({"goal": "g", "tasks": [{"id": "a", "title": "A", "status": "in_progress"}]}),
+            json!({"goal": "g", "tasks": [{"id": "a", "title": "A", "done": true}]}),
+        ] {
+            let err = apply(None, bad).err().unwrap().to_string();
+            assert!(
+                err.starts_with("The input does not fit update_plan:"),
+                "{err}"
+            );
+            assert!(err.contains("not in_progress"), "{err}");
+            assert!(
+                err.contains("done: [completed, total] integers, not boolean"),
+                "{err}"
+            );
+            assert!(err.contains("title <= 100 chars"), "{err}");
             assert!(err.ends_with("Nothing was changed."), "{err}");
         }
     }
