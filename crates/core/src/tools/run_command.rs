@@ -44,7 +44,7 @@ pub(crate) fn definition(max_timeout: Duration) -> ToolDefinition {
     let max_ms = max_timeout.as_millis();
     ToolDefinition {
             name: "run_command".to_string(),
-            description: "Run a command in the Linux OS sandbox. Pass the executable and its arguments as an array; nothing is interpreted by a shell unless you run one. Workspace files are writable; Git metadata is read-only and agent state is hidden. System runtimes and directories the user exposed are read-only. There is no network, and the host HOME and credentials are unavailable. Depending on the user's settings the command runs at once or after the user approves it; a denied command must not be retried. Output beyond the limit is cut from the middle and saved in full under .socium/outputs; read the saved files with read_file and offset. Use git_commit for commits."
+            description: "Run a command in the Linux OS sandbox. Pass the executable and its arguments as an array; nothing is interpreted by a shell unless you run one. Workspace files are writable; Git metadata is read-only and agent state is hidden. System runtimes and directories the user exposed are read-only. There is no network, and the host HOME and credentials are unavailable. Depending on the user's settings the command runs at once or after the user approves it; a denied command must not be retried. Output beyond the limit is cut from the middle and saved in full under .socium/outputs (hidden from commands; read with read_file and offset). Use git_commit for commits."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -194,10 +194,32 @@ where
         || execution.timed_out
         || execution.exit_code != Some(0)
     {
+        if let Some(hint) = scratch_boundary_hint(&request.command, &output) {
+            output.push_str(hint);
+        }
         Err(output.into())
     } else {
         Ok(output)
     }
+}
+
+fn scratch_boundary_hint(command: &[String], output: &str) -> Option<&'static str> {
+    let touches_scratch = command.iter().any(|arg| arg.contains(".socium/scratch"));
+    if !touches_scratch {
+        return None;
+    }
+    let touches_python = command.iter().any(|arg| arg.contains(".py"));
+    if touches_python && output.contains("ModuleNotFoundError") {
+        return Some(
+            "\nHint: Python scripts in .socium/scratch/ do not include '.' in sys.path; retry with PYTHONPATH=.",
+        );
+    }
+    if output.contains("Read-only file system") {
+        return Some(
+            "\nHint: .socium/scratch is a mounted directory and cannot be removed itself; leave it or remove only files inside it.",
+        );
+    }
+    None
 }
 
 fn execute_command(
@@ -762,6 +784,43 @@ mod tests {
         assert_eq!(
             left[0],
             format!("1-{:04}-0.stderr", total - MAX_KEPT_COMMAND_OUTPUTS + 1)
+        );
+    }
+
+    #[test]
+    fn scratch_boundary_hints_guide_pythonpath_and_readonly_mount_failures_only() {
+        let cmd = |args: &[&str]| args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            scratch_boundary_hint(
+                &cmd(&["python3", ".socium/scratch/probe.py"]),
+                "ModuleNotFoundError: No module named 'pkg'"
+            ),
+            Some(
+                "\nHint: Python scripts in .socium/scratch/ do not include '.' in sys.path; retry with PYTHONPATH=."
+            )
+        );
+        assert_eq!(
+            scratch_boundary_hint(
+                &cmd(&["rm", "-rf", ".socium/scratch"]),
+                "rm: cannot remove '.socium/scratch': Read-only file system"
+            ),
+            Some(
+                "\nHint: .socium/scratch is a mounted directory and cannot be removed itself; leave it or remove only files inside it."
+            )
+        );
+        assert_eq!(
+            scratch_boundary_hint(
+                &cmd(&["python3", "tests/test_app.py"]),
+                "ModuleNotFoundError: No module named 'pkg'"
+            ),
+            None
+        );
+        assert_eq!(
+            scratch_boundary_hint(
+                &cmd(&["python3", ".socium/scratch/probe.py"]),
+                "AssertionError: expected 1"
+            ),
+            None
         );
     }
 }

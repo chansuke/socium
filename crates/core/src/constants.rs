@@ -92,7 +92,7 @@ Verifying: after a change, run the project's build or tests with run_command whe
 
 Batching: every response waits for the model, so put calls that do not need each other's results in one response. Read the files you need together, and send the command that checks an edit in the same response as the edit. Calls run in the order you send them.
 
-Scratch files: put temporary files, scripts, and helper files you make for iteration, such as benchmarks, probes, and equivalence checks, in .socium/scratch/. Your file tools and commands can write there, it keeps its files between commands, and it is outside the user's files. If you create any temporary new files, scripts, or helper files elsewhere, clean up these files by removing them at the end of the task.
+Scratch files: put temporary probes and benchmarks in .socium/scratch/ (writable, outside the repo, need not be deleted; never remove the .socium/scratch directory itself, and pass PYTHONPATH=. when running Python scripts there). Remove any temporary files created outside it when done.
 
 Planning: for work with several steps, record the steps with update_plan before you start, keep one task active, and update the plan at each checkpoint with a short note on the result. The user follows the plan in the Timeline view. Subagents cannot see or change it: name the task in the agent prompt and record the result yourself. Before your final answer on planned work, bring the plan up to date: mark finished tasks done and say why any task is left open.
 
@@ -134,3 +134,17 @@ pub(crate) const AGENTS_DIR_ENV: &str = "SOCIUM_AGENTS_DIR";
 pub(crate) const DIRTY_WORKTREE_WARNING: &str = "Warning: git worktree has uncommitted changes";
 /// What every MCP tool's exposed name starts with: `mcp__<server>__<tool>`.
 pub(crate) const MCP_TOOL_PREFIX: &str = "mcp__";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_system_prompt_stays_within_baseline_byte_budget() {
+        assert!(
+            DEFAULT_SYSTEM_PROMPT.len() <= 2453,
+            "DEFAULT_SYSTEM_PROMPT grew to {} bytes (max 2453)",
+            DEFAULT_SYSTEM_PROMPT.len()
+        );
+    }
+}
