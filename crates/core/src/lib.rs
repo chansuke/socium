@@ -306,6 +306,7 @@ pub struct AgentService {
     /// Why a server or a tool was left out, kept from a startup that
     /// settled before a turn until the next turn reports it.
     mcp_warnings: Vec<String>,
+    verify_before_stop: bool,
 }
 
 enum McpStartup {
@@ -581,6 +582,7 @@ impl AgentService {
             sandbox: SandboxCheck::Passed,
             mcp: McpStartup::Ready(None),
             mcp_warnings: Vec::new(),
+            verify_before_stop: true,
         };
         service.context_window_override = service.limit_override("CONTEXT_WINDOW_TOKENS");
         service.compaction_threshold_override =
@@ -1648,6 +1650,11 @@ impl AgentService {
         self.settings.approval.mode
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_verify_before_stop(&mut self, enabled: bool) {
+        self.verify_before_stop = enabled;
+    }
+
     /// Lets every tool call run without asking for the rest of this
     /// process (`--dangerously-skip-permissions`); deny rules and the
     /// sandbox still apply.
@@ -1830,6 +1837,7 @@ impl AgentService {
                 clock,
                 web_search: self.web_search.as_ref(),
                 mcp: self.mcp.registry(),
+                verify_before_stop: self.verify_before_stop,
             };
             let raw_len = self.messages.len();
             let active_model = self.selected_model.clone();

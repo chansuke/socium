@@ -1487,6 +1487,72 @@ async fn continuing_after_the_output_limit_stops_after_three_attempts() {
     );
 }
 
+#[tokio::test]
+async fn unverified_code_edit_is_nudged_once_and_discards_premature_reply_text() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "pub fn answer() -> u32 { 1 }\n").unwrap();
+    let patch = ProviderResponse {
+        message: AgentMessageResponse {
+            content: vec![ContentBlock::ToolUse {
+                id: "call-edit".into(),
+                name: "apply_patch".into(),
+                input: json!({"patch": "*** Begin Patch\n*** Update File: lib.rs\n@@\n-pub fn answer() -> u32 { 1 }\n+pub fn answer() -> u32 { 42 }\n*** End Patch"}),
+            }],
+            ..Default::default()
+        },
+        streamed_text: false,
+        usage: None,
+    };
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(patch),
+            Ok(text_provider_response("premature claim", None)),
+            Ok(text_provider_response("verified final answer", None)),
+        ],
+        1000,
+    );
+    let mut rejected = Vec::new();
+    let reply = agent
+        .submit_with_progress("fix answer".into(), |progress| {
+            if let AgentProgress::Activity(event) = progress
+                && let crate::activity::ActivityKind::StopVerificationRejected { attempt, reason } =
+                    event.kind
+            {
+                rejected.push((attempt, reason));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.text, "verified final answer",
+        "premature reply text before verification rejection must not leak into final reply"
+    );
+    assert_eq!(
+        rejected,
+        vec![(1, "workspace_edited_without_verification".to_string())]
+    );
+    let third_request = requests.lock().unwrap()[2].to_string();
+    assert!(
+        third_request.contains("edited workspace files without running a verification command"),
+        "{third_request}"
+    );
+    drop(agent);
+
+    // Disabling verify_before_stop skips the pre-stop check.
+    let (mut disabled, _) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(patch_call("lib.rs", "42", "99")),
+            Ok(text_provider_response("finished without verify", None)),
+        ],
+        1000,
+    );
+    disabled.set_verify_before_stop(false);
+    let reply = disabled.submit("change again".into()).await.unwrap();
+    assert_eq!(reply.text, "finished without verify");
+}
+
 /// Writes `count` files of about `bytes` each and returns a response that
 /// reads them all in one round.
 fn large_reads(root: &std::path::Path, count: usize, bytes: usize) -> ProviderResponse {

@@ -150,6 +150,12 @@ pub enum ActivityKind {
     UserSteered {
         text: String,
     },
+    /// The main agent tried to end the turn with unverified workspace edits,
+    /// and the turn asked it to run a verification command first.
+    StopVerificationRejected {
+        attempt: usize,
+        reason: String,
+    },
 }
 
 /// Stamps events with the turn they belong to and the time since it began.
