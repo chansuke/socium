@@ -517,6 +517,14 @@ impl ActivityModel {
                     "Plan not updated for {rounds} rounds; the agent was reminded"
                 )),
             ),
+            ActivityKind::StopVerificationRejected { attempt, reason } => self.push(
+                turn_id,
+                round,
+                agent,
+                ItemKind::Signal(format!(
+                    "Unverified changes before stop ({reason}); verification requested (attempt {attempt})"
+                )),
+            ),
             ActivityKind::TurnFinished { ok, error } => {
                 if let Some(Item {
                     kind: ItemKind::Turn { outcome, .. },

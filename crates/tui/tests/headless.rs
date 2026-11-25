@@ -241,6 +241,7 @@ fn skipping_permissions_runs_a_call_that_would_need_approval() {
             json!({"command": "create", "path": "build.rs", "file_text": "fn main() {}\n"}),
         ),
         text_reply("done"),
+        text_reply("done"),
     ]);
     let fixture = fixture(port);
     let output = command(

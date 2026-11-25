@@ -64,6 +64,9 @@ pub(crate) struct TurnContext<'a> {
     /// The MCP servers whose tools are among `tools`; the main agent's
     /// alone, so `None` for subagents.
     pub(crate) mcp: Option<&'a std::sync::Arc<crate::mcp::McpRegistry>>,
+    /// Whether the main agent is nudged once before stopping with unverified
+    /// workspace edits.
+    pub(crate) verify_before_stop: bool,
 }
 
 pub(crate) struct TurnOutcome {
@@ -124,6 +127,7 @@ where
     let mut estimate_scale = None;
     let mut interruptions = 0;
     let mut continuations = 0;
+    let mut verifier = crate::agent::verify::TurnVerificationTracker::new();
     let clock = ctx.clock;
     for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
@@ -409,6 +413,35 @@ where
             continue;
         }
         if !supports_tools || calls.is_empty() {
+            if ctx.verify_before_stop
+                && supports_tools
+                && plan.is_some()
+                && round_number < MAX_TOOL_ROUNDS
+                && response.message.stop_reason.as_deref() != Some("max_tokens")
+                && ctx.tools.iter().any(|tool| tool.name() == "run_command")
+                && let Some(rejection) =
+                    verifier.check_before_stop(ctx.workspace_root, plan.as_deref())
+            {
+                assistant_text_chunks.clear();
+                messages.push(Message::user_text(rejection.prompt));
+                checkpoint(
+                    messages,
+                    serde_json::json!({
+                        "type": "verify_rejected",
+                        "round": round + 1,
+                        "attempt": rejection.attempt,
+                        "reason": &rejection.reason,
+                    }),
+                )?;
+                emit(
+                    on_progress,
+                    ActivityKind::StopVerificationRejected {
+                        attempt: rejection.attempt,
+                        reason: rejection.reason,
+                    },
+                );
+                continue;
+            }
             finished = true;
             break;
         }
@@ -724,6 +757,7 @@ where
                     ..
                 }
             );
+            verifier.observe_tool_call(round_number, &tool_name, &input, failed, ctx.subagents);
             if let ContentBlock::ToolResult { content, .. } = &result {
                 on_progress(AgentProgress::ToolCallRecorded(
                     crate::transcript::tool_entry(
@@ -1069,6 +1103,7 @@ mod tests {
             clock: ActivityClock::start(0),
             web_search: None,
             mcp: None,
+            verify_before_stop: true,
         };
         let agent = |agent_type: &str| {
             (
