@@ -48,11 +48,11 @@ pub(crate) fn tool_definition() -> ToolDefinition {
                         "properties": {
                             "id": {"type": "string", "description": "Stable short ID such as parse-args; reuse it to change the task."},
                             "parent": {"type": ["string", "null"], "description": "ID of the task this one is part of; null moves it to the top level. Leave out to keep it."},
-                            "title": {"type": "string", "description": format!("Required for a new task: the outcome in a few words, at most {MAX_TITLE_CHARS} characters.")},
-                            "status": {"type": "string", "enum": statuses, "description": "For a task without subtasks. A task with subtasks takes its status from them and accepts only dropped, which drops its subtasks too."},
-                            "done": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": MAX_UNITS}, "minItems": 2, "maxItems": 2, "description": "[completed, total] units for a task without subtasks, such as [3, 7] for 3 of 7 failing tests fixed. Without status, it sets pending, active or done."},
+                            "title": {"type": "string", "description": format!("Required for a new task: concise outcome (<= {MAX_TITLE_CHARS} chars).")},
+                            "status": {"type": "string", "enum": statuses, "description": "For a leaf task: pending, active (not in_progress), blocked, done or dropped. A group takes its status from its subtasks and accepts only dropped."},
+                            "done": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": MAX_UNITS}, "minItems": 2, "maxItems": 2, "description": "[completed, total] 2-integer array (never boolean) for a leaf task, such as [3, 7]. Without status, it sets pending, active or done."},
                             "weight": {"type": "integer", "minimum": 1, "maximum": MAX_WEIGHT, "description": "Effort relative to sibling tasks; default 1. A task split into subtasks keeps its weight."},
-                            "note": {"type": "string", "description": format!("What changed and why, at most {MAX_NOTE_CHARS} characters. Required when an existing task's status, done, parent or weight changes, and for a blocked or dropped task.")}
+                            "note": {"type": "string", "description": format!("What changed and why (<= {MAX_NOTE_CHARS} chars). Required whenever status, done, parent or weight changes, and for a blocked or dropped task.")}
                         }
                     }
                 }
