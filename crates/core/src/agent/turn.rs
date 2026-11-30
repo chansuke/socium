@@ -264,12 +264,14 @@ where
         };
         // A reply that broke off is in neither the history nor the saved
         // intent, and none of its calls ran, so the same request is safe to
-        // send again. It is a round of its own: what was shown of the broken
-        // one stays, and its call counts as one without usage.
+        // send again. It is a round of its own, so the last round has no
+        // other attempt: what was shown of the broken one stays, and its
+        // call counts as one without usage.
         if let Err(AgentError::Provider(err)) = &result
             && err.is_retryable()
             && received
             && interruptions < MAX_RETRIES
+            && round_number < MAX_TOOL_ROUNDS
         {
             interruptions += 1;
             let delay = std::time::Duration::from_secs(1 << interruptions);

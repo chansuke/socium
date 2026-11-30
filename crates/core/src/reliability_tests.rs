@@ -1281,6 +1281,44 @@ async fn a_reply_that_keeps_breaking_off_fails_after_four_attempts() {
     assert_eq!(requests.lock().unwrap().len(), 4);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_breaks_off_in_the_last_round_is_the_turns_error() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("f"), "hello").unwrap();
+    let mut responses = (1..MAX_TOOL_ROUNDS)
+        .map(|_| Ok(response(&[("read_file", json!({"path": "f"}))])))
+        .collect::<Vec<_>>();
+    responses.push(stalled());
+    let mut provider = ScriptedProvider::new(responses);
+    provider.text_before_errors = Some("half");
+    let requests = provider.recorded_requests.clone();
+    let mut agent = AgentService::with_provider(
+        root.path().into(),
+        Box::new(provider),
+        "test".into(),
+        1000,
+        crate::test_support::http_client(),
+    );
+    let mut promised = Vec::new();
+    let result = agent
+        .submit_with_progress("read".into(), |event| match event {
+            AgentProgress::ReplyInterrupted { message } => promised.push(message),
+            AgentProgress::Activity(ActivityEvent {
+                kind: ActivityKind::Warning { message },
+                ..
+            }) => promised.push(message),
+            _ => {}
+        })
+        .await;
+    assert!(
+        matches!(result, Err(AgentError::Provider(ProviderError::Stalled(_)))),
+        "{:?}",
+        result.err()
+    );
+    assert!(promised.is_empty(), "{promised:?}");
+    assert_eq!(requests.lock().unwrap().len(), MAX_TOOL_ROUNDS);
+}
+
 #[tokio::test]
 async fn invalid_requests_fail_at_once_and_retries_stop_after_four_attempts() {
     let root = tempfile::tempdir().unwrap();
