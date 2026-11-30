@@ -159,19 +159,11 @@ pub(crate) async fn compact_history(
             )
         }
     };
-    let first_request = previous
-        .and_then(|summary| summary.first_request.clone())
-        .or_else(|| ConversationSummary::first_request_of(&messages[..boundary]));
     Ok(Compaction {
         summary_state: ConversationSummaryState {
-            summary: Some(ConversationSummary {
-                covered_messages: boundary,
-                text,
-                // Everything after the cut so far was produced against the
-                // replaced history.
-                thinking_valid_from: Some(messages.len()),
-                first_request,
-            }),
+            summary: Some(ConversationSummary::covering(
+                messages, boundary, text, previous,
+            )),
         },
         covered_messages: boundary,
         fallback_reason,
