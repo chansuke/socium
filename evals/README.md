@@ -80,9 +80,44 @@ Run each side with `--comparison controlled` (the default) to compare
 harnesses or changes with the same model, endpoint, budget, and per-run cost cap;
 `compare.py` refuses the pair if those differ. Use `--comparison defaults`
 for each harness as it ships, where they may differ and the report lists
-which do. Keep the two kinds in separate files. Only Socium is wired in
-today; another harness would need its own runner that writes the same
-records.
+which do. Keep the two kinds in separate files.
+
+## Comparing harnesses
+
+`run_harnesses.py` runs the same tasks and checks with Socium, Codex, and dsh
+([deepseek-harness](https://github.com/shiguredo/deepseek-harness)) on
+DeepSeek's `deepseek-flash`, at high reasoning effort. It writes one file per
+side for `compare.py`. The comment at the top says how each side is run.
+
+```sh
+nix develop -c python3 evals/run_harnesses.py socium=head/bin/socium \
+  codex=/path/to/codex dsh=/path/to/dsh --image IMAGE \
+  --codex-models models.json --budget-usd 10 --ledger spent.jsonl \
+  --out-dir results --repeat 3
+python3 evals/compare.py results/socium.jsonl results/codex.jsonl
+```
+
+- The paths to Codex and dsh must exist on this machine. Codex must come from
+  the Nix store. The directory that holds `dsh` is mounted in the container,
+  and everything it starts must be in the image.
+- `IMAGE` needs Python 3 at `/usr/bin/python3` and a built dsh.
+- `models.json` is the model catalog in DeepSeek's
+  [setup for Codex](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/).
+- All model calls go through `meter.py`, which alone holds
+  `DEEPSEEK_API_KEY`. It reserves the most a call can cost before sending it,
+  so the money in the ledger cannot pass `--budget-usd`. Keep one ledger for
+  all runs that share a budget.
+- Costs use DeepSeek's peak prices at any hour, so they are upper bounds.
+- When the budget runs out, or the provider refuses the account (such as 402
+  for an empty balance), the evaluation stops. Runs that it cut off are left
+  out, not counted as failures.
+- The records have no tool errors, argument errors, or refused approvals,
+  because the harnesses do not report them in the same way. `compare.py`
+  shows argument errors as 0 for these files, which is not a measurement.
+
+Socium runs on this machine in its own sandbox, and the other two run in a
+container. `seconds` therefore includes starting the container, and
+`model_seconds` covers only the model calls.
 
 ## Checking the evaluation itself
 
