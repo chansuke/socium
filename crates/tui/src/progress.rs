@@ -117,6 +117,7 @@ impl App {
                 });
             }
             AgentProgress::CompactionStarted => {
+                self.pop_thinking_message();
                 self.push_message(
                     Speaker::System,
                     "Compacting conversation context…".to_string(),

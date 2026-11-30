@@ -17,7 +17,8 @@ struct Scenario {
     description: String,
     /// Columns and rows of the terminal; 80 by 24 when left out.
     size: Option<[u16; 2]>,
-    /// The state the app starts in: `empty`, `activity` or `interrupted`.
+    /// The state the app starts in: `empty`, `activity`, `interrupted` or
+    /// `compacted`.
     #[serde(default = "empty")]
     fixture: String,
     step: Vec<Step>,
@@ -91,8 +92,35 @@ fn fixture(name: &str) -> App {
             }
             app
         }
+        "compacted" => {
+            let mut app = App::for_test();
+            app.push_message(crate::transcript::Speaker::User, "explain the view");
+            for event in [
+                AgentProgress::ModelRequestStarted {
+                    round: 1,
+                    provider: "Test".into(),
+                },
+                AgentProgress::CompactionStarted,
+                AgentProgress::CompactionFinished {
+                    covered_messages: 12,
+                    used_llm: true,
+                },
+                AgentProgress::ModelRequestStarted {
+                    round: 2,
+                    provider: "Test".into(),
+                },
+                AgentProgress::AssistantText {
+                    text: "The view is drawn from the app state.".into(),
+                },
+            ] {
+                app.apply_progress(event);
+            }
+            app
+        }
         other => {
-            panic!("unknown fixture {other:?}; use \"empty\", \"activity\" or \"interrupted\"")
+            panic!(
+                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\" or \"compacted\""
+            )
         }
     }
 }
