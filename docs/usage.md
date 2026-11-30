@@ -156,10 +156,13 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
   for word beside the summary.
 - One tool result holds at most 100,000 characters; when the results of a round
   would overflow the window, they are cut to fit, and if that is not enough the
-  turn stops, the history is compacted, and you can ask Socium to continue.
-- When the provider is overloaded, rate limits, or the connection fails or goes
-  quiet for 180 seconds before any output, the request is retried up to three
-  times; a long answer is never cut off while data keeps arriving. An answer
+  history is compacted and the turn goes on. The turn stops only when the
+  window fills again before the model answers.
+- When the provider is overloaded, rate limits, or the connection fails, breaks
+  off, or goes quiet for 180 seconds, the request is sent again up to three
+  times. If part of the answer was already shown, it stays, and the new answer
+  starts after a notice. A long answer is never cut off while data keeps
+  arriving. An answer
   that stops at the output limit is kept with a notice.
 
 See the [reliability and recovery guide](daily-reliability.md) for storage

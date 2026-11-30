@@ -227,7 +227,7 @@ pub(crate) fn run_subagent<'a>(
         // A call runs once its intent is saved, so the saved intents are
         // the calls that ran; one refused or denied before that has none.
         let intents_before = record.tool_events.len();
-        let result = run_in_window(&child, &mut record, resumed_from, &mut forward).await;
+        let result = run_in_window(&child, &mut record, &mut forward).await;
         stats.tool_calls = record.tool_events.len() - intents_before;
         let answered = record.messages[resumed_from..]
             .iter()
@@ -281,21 +281,15 @@ pub(crate) fn run_subagent<'a>(
 /// Runs the subagent's tool loop on what of `record` fits its window,
 /// saving the record at every checkpoint. A history that does not fit is
 /// summarized first, and a loop whose window fills goes on from the
-/// summary, as the main agent does when the user asks it to continue.
+/// summary, as the main agent's does.
 async fn run_in_window(
     ctx: &TurnContext<'_>,
     record: &mut SubagentRecord,
-    run_from: usize,
     on_progress: &mut (impl FnMut(AgentProgress) + Send),
 ) -> Result<(), AgentError> {
     let budget =
         resolve_context_budget(ctx.context_window, ctx.max_tokens).with_scale(ctx.estimate_scale);
-    let rounds = |record: &SubagentRecord| {
-        record.messages[run_from..]
-            .iter()
-            .filter(|message| matches!(message.role, Role::Assistant))
-            .count()
-    };
+    let mut rounds_done = 0;
     loop {
         let history = history_input_tokens(
             &record.messages,
@@ -317,7 +311,6 @@ async fn run_in_window(
         record.summary_state = prepared.summary_state;
         let mut context = prepared.messages;
         let (raw_len, initial_len) = (record.messages.len(), context.len());
-        let rounds_done = rounds(record);
         let segment = TurnContext {
             rounds_done,
             ..*ctx
@@ -338,7 +331,9 @@ async fn run_in_window(
         };
         match run_agent_turn(&segment, &mut context, None, on_progress, &mut checkpoint).await {
             // A loop that got no answer would fill the window again.
-            Err(AgentError::ContextFull(_)) if rounds(record) > rounds_done => {}
+            Err(AgentError::ContextFull {
+                rounds_done: done, ..
+            }) if record.messages.len() > raw_len => rounds_done = done,
             result => return result.map(drop),
         }
     }

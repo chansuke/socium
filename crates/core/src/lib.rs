@@ -1781,113 +1781,119 @@ impl AgentService {
             emit(&mut on_progress, ActivityKind::Warning { message });
         }
         if self.should_auto_compact()? {
-            on_progress(AgentProgress::CompactionStarted);
-            emit(&mut on_progress, ActivityKind::CompactionStarted);
-            match self.run_compaction().await {
-                Ok(report) => {
-                    if let Some(reason) = &report.fallback_reason {
-                        emit(
-                            &mut on_progress,
-                            ActivityKind::Warning {
-                                message: reason.clone(),
-                            },
-                        );
-                    }
-                    on_progress(AgentProgress::CompactionFinished {
-                        covered_messages: report.covered_messages,
-                        used_llm: report.used_llm,
-                    });
-                    emit(&mut on_progress, report.finished);
-                }
-                // Compaction must never block the conversation; the
-                // budget-based trimming below still bounds the prompt.
-                Err(AgentError::NothingToCompact) => {}
-                Err(err) => emit(
-                    &mut on_progress,
-                    ActivityKind::Warning {
-                        message: format!("Auto-compaction failed: {err}"),
-                    },
-                ),
-            }
+            self.compact_for_turn(clock, &mut on_progress).await;
         }
-        let prepared_context = prepare_context_messages(
-            &self.messages,
-            &self.summary_state,
-            self.context_budget(),
-            &self.active_model.id,
-            &self.tools,
-        )?;
-        let initial_len = prepared_context.messages.len();
-        let mut context_messages = prepared_context.messages;
         let edit_origin = crate::tools::edit_history::EditOrigin {
             session_id: self.session_id.clone(),
             turn_id,
         };
         let client = self.client.get()?;
-        let turn_context = TurnContext {
-            provider: self.provider.as_ref(),
-            client: &client,
-            model: &self.active_model.id,
-            system: &self.system_prompt,
-            project_instructions: self.project_instructions.as_deref().unwrap_or(""),
-            context_window: self.context_window(),
-            max_tokens: self.max_tokens,
-            estimate_scale: self.estimate_scale,
-            compaction: (
-                self.compaction_provider
-                    .as_deref()
-                    .unwrap_or(self.provider.as_ref()),
-                &self.compaction_model,
-            ),
-            rounds_done: 0,
-            tools: &self.tools,
-            subagents: &self.subagents,
-            workspace_root: &self.workspace_root,
-            edit_origin: Some(&edit_origin),
-            session_id: &self.session_id,
-            request_session: &self.request_session,
-            control: &self.control,
-            settings: &self.settings,
-            clock,
-            web_search: self.web_search.as_ref(),
-            mcp: self.mcp.registry(),
-        };
-        let raw_len = self.messages.len();
-        let active_model = self.selected_model.clone();
-        let session_name = self.session_name.clone();
-        let request_session = self.request_session.clone();
-        self.summary_state = prepared_context.summary_state;
-        let path = &self.conversation_path();
-        let raw_messages = &mut self.messages;
-        let summary = &self.summary_state;
-        let events = &mut self.events;
-        let mut checkpoint = |context: &[Message],
-                              event: serde_json::Value|
-         -> std::io::Result<()> {
-            raw_messages.truncate(raw_len);
-            raw_messages.extend_from_slice(&context[initial_len..]);
-            events.push(serde_json::json!({"sequence":events.len(),"turn_id":turn_id,"message_offset":raw_messages.len(),"event":event}));
-            session::save_conversation(
-                path,
-                &ConversationStateRef {
-                    schema_version: 1,
-                    messages: raw_messages,
-                    events,
-                    summary_state: summary,
-                    active_model: active_model.as_deref(),
-                    name: session_name.as_deref(),
-                    request_session: Some(&request_session),
-                },
+        let mut rounds_done = 0;
+        // What the model said before its history was last summarized.
+        let mut earlier_text = Vec::new();
+        let result = loop {
+            let prepared_context = prepare_context_messages(
+                &self.messages,
+                &self.summary_state,
+                self.context_budget(),
+                &self.active_model.id,
+                &self.tools,
+            );
+            let prepared_context = match prepared_context {
+                Ok(prepared) => prepared,
+                Err(err) if rounds_done == 0 => return Err(err.into()),
+                // The turn has begun, so it ends as a failed one below.
+                Err(err) => break Err(err.into()),
+            };
+            let initial_len = prepared_context.messages.len();
+            let mut context_messages = prepared_context.messages;
+            let turn_context = TurnContext {
+                provider: self.provider.as_ref(),
+                client: &client,
+                model: &self.active_model.id,
+                system: &self.system_prompt,
+                project_instructions: self.project_instructions.as_deref().unwrap_or(""),
+                context_window: self.context_window(),
+                max_tokens: self.max_tokens,
+                estimate_scale: self.estimate_scale,
+                compaction: (
+                    self.compaction_provider
+                        .as_deref()
+                        .unwrap_or(self.provider.as_ref()),
+                    &self.compaction_model,
+                ),
+                rounds_done,
+                tools: &self.tools,
+                subagents: &self.subagents,
+                workspace_root: &self.workspace_root,
+                edit_origin: Some(&edit_origin),
+                session_id: &self.session_id,
+                request_session: &self.request_session,
+                control: &self.control,
+                settings: &self.settings,
+                clock,
+                web_search: self.web_search.as_ref(),
+                mcp: self.mcp.registry(),
+            };
+            let raw_len = self.messages.len();
+            let active_model = self.selected_model.clone();
+            let session_name = self.session_name.clone();
+            let request_session = self.request_session.clone();
+            self.summary_state = prepared_context.summary_state;
+            let path = &self.conversation_path();
+            let raw_messages = &mut self.messages;
+            let summary = &self.summary_state;
+            let events = &mut self.events;
+            let mut checkpoint = |context: &[Message],
+                                  event: serde_json::Value|
+             -> std::io::Result<()> {
+                raw_messages.truncate(raw_len);
+                raw_messages.extend_from_slice(&context[initial_len..]);
+                events.push(serde_json::json!({"sequence":events.len(),"turn_id":turn_id,"message_offset":raw_messages.len(),"event":event}));
+                session::save_conversation(
+                    path,
+                    &ConversationStateRef {
+                        schema_version: 1,
+                        messages: raw_messages,
+                        events,
+                        summary_state: summary,
+                        active_model: active_model.as_deref(),
+                        name: session_name.as_deref(),
+                        request_session: Some(&request_session),
+                    },
+                )
+            };
+            let result = run_agent_turn(
+                &turn_context,
+                &mut context_messages,
+                Some(&mut plan),
+                &mut on_progress,
+                &mut checkpoint,
             )
+            .await;
+            match &result {
+                // The window filled in the middle of the turn, so it goes on
+                // from a summary. A loop that got no answer since the last one
+                // would fill the window again.
+                Err(AgentError::ContextFull {
+                    rounds_done: done, ..
+                }) if self.messages.len() > raw_len => rounds_done = *done,
+                _ => break result,
+            }
+            earlier_text.extend(
+                self.messages[raw_len..]
+                    .iter()
+                    .filter(|message| matches!(message.role, crate::conversation::Role::Assistant))
+                    .map(|message| match &message.content {
+                        crate::conversation::MessageContent::Blocks(blocks) => {
+                            crate::agent::turn::extract_text(blocks)
+                        }
+                        crate::conversation::MessageContent::Text(text) => text.clone(),
+                    })
+                    .filter(|text| !text.is_empty()),
+            );
+            self.compact_for_turn(clock, &mut on_progress).await;
         };
-        let result = run_agent_turn(
-            &turn_context,
-            &mut context_messages,
-            Some(&mut plan),
-            &mut on_progress,
-            &mut checkpoint,
-        )
-        .await;
         // The live plan and the replay of what was saved must agree. A failed
         // turn may have applied a call whose result was not saved, so only a
         // finished turn is checked.
@@ -1913,9 +1919,9 @@ impl AgentService {
             ))
             .into());
         }
-        if let Err(AgentError::ContextFull(_)) = &result {
-            // The window filled in the middle of the turn. Compacting now
-            // makes the next message fit; the user decides how to go on.
+        if let Err(AgentError::ContextFull { .. }) = &result {
+            // The window filled again before the model answered. Compacting
+            // now makes the next message fit; the user decides how to go on.
             self.last_measured_usage = None;
             let compacted = match self.run_compaction().await {
                 Ok(report) => {
@@ -1930,8 +1936,15 @@ impl AgentService {
                     format!("Compaction also failed ({err}); start a new session with /clear.")
                 }
             };
-            if let Err(AgentError::ContextFull(message)) = result {
-                return Err(AgentError::ContextFull(format!("{message}. {compacted}")));
+            if let Err(AgentError::ContextFull {
+                message,
+                rounds_done,
+            }) = result
+            {
+                return Err(AgentError::ContextFull {
+                    message: format!("{message}. {compacted}"),
+                    rounds_done,
+                });
             }
         }
         let outcome = result?;
@@ -1942,7 +1955,11 @@ impl AgentService {
             self.estimate_scale = scale;
         }
         Ok(AgentReply {
-            text: outcome.assistant_text_chunks.join("\n"),
+            text: earlier_text
+                .into_iter()
+                .chain(outcome.assistant_text_chunks)
+                .collect::<Vec<_>>()
+                .join("\n"),
             notices: outcome.notices,
         })
     }
@@ -1975,6 +1992,35 @@ impl AgentService {
             .unwrap_or_else(|e| e.into_inner())
             .observe(&ActivityClock::start(0).event(0, report.finished.clone()));
         Ok(report)
+    }
+
+    /// Compacts the history before or in the middle of a turn and reports
+    /// it. A failure must never block the conversation: preparing the
+    /// context still bounds the prompt.
+    async fn compact_for_turn(
+        &mut self,
+        clock: ActivityClock,
+        on_progress: &mut (impl FnMut(AgentProgress) + Send),
+    ) {
+        let activity = |kind| AgentProgress::Activity(clock.event(0, kind));
+        on_progress(AgentProgress::CompactionStarted);
+        on_progress(activity(ActivityKind::CompactionStarted));
+        match self.run_compaction().await {
+            Ok(report) => {
+                if let Some(message) = report.fallback_reason {
+                    on_progress(activity(ActivityKind::Warning { message }));
+                }
+                on_progress(AgentProgress::CompactionFinished {
+                    covered_messages: report.covered_messages,
+                    used_llm: report.used_llm,
+                });
+                on_progress(activity(report.finished));
+            }
+            Err(AgentError::NothingToCompact) => {}
+            Err(err) => on_progress(activity(ActivityKind::Warning {
+                message: format!("Auto-compaction failed: {err}"),
+            })),
+        }
     }
 
     fn should_auto_compact(&self) -> Result<bool, AgentError> {

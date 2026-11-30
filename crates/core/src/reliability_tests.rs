@@ -1444,7 +1444,7 @@ async fn results_that_overflow_the_window_mid_turn_are_cut_and_saved_as_sent() {
 }
 
 #[tokio::test]
-async fn a_window_that_fills_mid_turn_is_compacted_at_once() {
+async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
     let root = tempfile::tempdir().unwrap();
     // Twenty results cannot shrink below 2,000 characters each.
     let reads = large_reads(root.path(), 20, 20_000);
@@ -1473,18 +1473,27 @@ async fn a_window_that_fills_mid_turn_is_compacted_at_once() {
                 text: "x".repeat(90_000),
             }]));
     }
-    let err = agent
-        .submit("read all".into())
+    let mut rounds = Vec::new();
+    let reply = agent
+        .submit_with_progress("read all".into(), |event| {
+            if let AgentProgress::Activity(ActivityEvent {
+                round,
+                kind: ActivityKind::RoundFinished { .. },
+                ..
+            }) = event
+            {
+                rounds.push(round);
+            }
+        })
         .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("filled during the tool loop"), "{err}");
-    assert!(err.contains(" tokens). The history was compacted"), "{err}");
-    assert!(agent.summary_state.summary.is_some());
-    assert_eq!(requests.lock().unwrap().len(), 2);
-    let reply = agent.submit("continue".into()).await.unwrap();
+        .unwrap();
     assert_eq!(reply.text, "continuing");
+    assert!(agent.summary_state.summary.is_some());
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert!(rounds.is_sorted_by(|a, b| a < b), "{rounds:?}");
+    // The question, the reads, their results and the answer, after the four
+    // earlier messages: the raw history keeps every one, once.
+    assert_eq!(agent.messages.len(), 4 + 4);
 }
 
 #[tokio::test]
