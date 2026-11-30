@@ -12,7 +12,10 @@ pub const MAX_READ_OUTPUT_CHARACTERS: usize = 80_000;
 pub const MAX_LINE_CHARACTERS: usize = 2_000;
 /// Diff lines an edit result shows; the change itself is never cut.
 pub const MAX_EDIT_DIFF_LINES: usize = 80;
-pub const MAX_TOOL_ROUNDS: usize = 20;
+/// A backstop for a model that never stops calling tools, not a budget for
+/// the work: a turn that reaches it fails, so it is far above what long
+/// tasks need.
+pub const MAX_TOOL_ROUNDS: usize = 200;
 pub const MAX_LIST_ENTRIES: usize = 1000;
 pub const DEFAULT_SEARCH_RESULTS: usize = 50;
 pub const MAX_SEARCH_RESULTS: usize = 200;

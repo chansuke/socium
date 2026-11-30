@@ -50,7 +50,7 @@ Chosen option: 「同期の `agent` tool」。親の tool loop の中で子の t
 
 * 子は親と同じモデル、provider、workspace、`TaskControl`（取り消しと承認）を使う。（モデルと provider は ADR 9 と ADR 10 で選べるようになった。後の変更を参照。）
 * 子の文脈は、種類ごとの system prompt と、`prompt` を本文とする一つの user message だけから始まる。親の会話は見えない。
-* tool loop の上限は親と同じ 20 round。
+* tool loop の上限は親と同じ 20 round。（200 round になった。後の変更を参照。）
 * tool loop は、モデルに渡した tool 以外の呼び出しを `Unsupported tool` として拒否する。子がモデルの判断で `apply_patch` や `agent` を名指ししても実行されないので、子の権限は渡した tool の一覧で決まる。子の一覧には `agent` が無いので、入れ子にならない。
 * 成功したら、子の最後の assistant message の本文を tool 結果にする。20,000 文字を超えた分は切り、切ったことを書き添える。
 * tool 結果の末尾に、子の round 数、tool 呼び出しの数、token 使用量（入力は cache を含む）、所要時間を一行で付ける。失敗した場合も付ける。親のモデルと利用者が、委任にかかった費用を知れるようにするため。round は request を送ったものだけを子の Activity event から、tool 呼び出しは意図（`tool_started`）を保存して実行したものだけを子の checkpoint から数えるので、途中で止まった実行も測れる。渡していない tool の呼び出しや、利用者が退けた呼び出しは実行していないので数えない。
@@ -118,3 +118,5 @@ Claude Code の仕組みは公開文書（https://docs.anthropic.com/en/docs/cla
 * `agent` tool の入力は五つになった。必須の三つに加え、子のモデルを選ぶ任意の `model` と、保存した子を続ける任意の `resume` がある ([ADR 10](0010-サブエージェントのモデル選択と並行実行と記録と再開.md))。`model` は、子に使えるモデルが一つも無いときは出さない。
 * 子のモデルは、呼び出しの `model`、種類の `model` ([ADR 9](0009-利用者定義のサブエージェントを設定ディレクトリのmarkdownで定める.md))、親の現在のモデルの順に決める。親と同じモデルを使うのは、どちらも無いときだけ。provider、context window、最大出力も選んだモデルのものになる。
 * 子の system prompt は、すべての種類に共通の前置きの後に種類ごとの指示を置く ([ADR 9](0009-利用者定義のサブエージェントを設定ディレクトリのmarkdownで定める.md) の後の変更)。
+
+2026-11-30 に、親と子の tool loop の上限を 20 round から 200 round に上げた。20 round では、ローカルの模擬モデルで 20 round 以上かかる作業が最後の返答の前に失敗した。同じ台本を Codex 0.171.0 と deepseek-harness 75539d934 は 150 round まで終えた。上限は、tool を呼び続けて止まらないモデルを止めるために残す。
