@@ -165,10 +165,10 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
   ends the turn and leaves the summary as it was.
 - When the provider is overloaded, rate limits, or the connection fails, breaks
   off, or goes quiet for 180 seconds, Socium sends the request again. Before
-  any of the answer arrives, it does so up to three times. Once part of the
+  any of the answer arrives, it does so up to five times. Once part of the
   answer has arrived, what was shown stays, and Socium asks for the answer
   again after a notice, up to three times in a row. The two limits are counted
-  separately: each time Socium asks again, it can also retry up to three times
+  separately: each time Socium asks again, it can also retry up to five times
   before the new answer starts. Asking again uses one of the turn's 200
   rounds, so an answer that breaks off in the last round ends the turn. An
   answer that was complete before the connection broke off is kept. A long
