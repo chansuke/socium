@@ -20,6 +20,11 @@ The agents run with their approvals off, and Codex and dsh with their
 sandboxes off as well. The only commands are the ones in this file, but run
 other agents in a container without network access all the same.
 
+window-60 gives every agent a small context window and has each step print
+filler, so that the whole history cannot fit. The model refuses a request
+over the window with its wire's own error, and answers a request to
+summarize the history with a fixed summary.
+
 usage: endurance.py AGENT=PATH [AGENT=PATH ...] [--case NAME ...] [--repeat N] --out FILE
        AGENT is one of: socium codex dsh; AGENT:LABEL=PATH names one side of
        a comparison of two binaries
@@ -46,6 +51,14 @@ OUTPUT_TOKENS = 20
 FAULT_STEP = 3
 FAULT_STEPS = 5
 TIMEOUT_SECONDS = 300
+MAX_OUTPUT_TOKENS = 8_000
+# About 11,400 characters, under every agent's limit for one tool result.
+FILLER = "seq 1 2500"
+SUMMARY = "Every checklist step so far is done. Continue with the next step."
+# What marks a request to summarize the history, in its system prompt
+# (Socium) or its last message (Codex, dsh).
+SUMMARY_REQUESTS = ("You compact the conversation history", "CONTEXT CHECKPOINT COMPACTION",
+                    "acting as a compaction engine")
 
 # name: (steps, fault or None, times the fault is served)
 CASES = {
@@ -65,6 +78,10 @@ CASES = {
     "unknown-tool": (FAULT_STEPS, "unknown-tool", 1),
 }
 
+# name: the model's context window in tokens, which the agent is told of
+WINDOWS = {"window-60": 100_000}
+CASES.update({name: (60, None, 0) for name in WINDOWS})
+
 
 # The agents' shell tools, by name: how each takes one command line.
 SHELL_TOOLS = {
@@ -82,6 +99,12 @@ def steps_done(repo):
 def shell_tool(body):
     names = {t.get("name") or t.get("function", {}).get("name") for t in body.get("tools") or []}
     return next((name for name in SHELL_TOOLS if name in names), None)
+
+
+def asks_for_summary(body):
+    history = body.get("messages") or body.get("input") or []
+    ends = json.dumps([body.get("system") or body.get("instructions"), history[-1:]])
+    return any(mark in ends for mark in SUMMARY_REQUESTS)
 
 
 class Reply:
@@ -163,8 +186,11 @@ def without_cache_marks(value):
 class Script:
     """What the loopback model has been asked and what it answers next."""
 
-    def __init__(self, repo, steps, fault, times):
+    def __init__(self, repo, steps, fault, times, window=None):
         self.repo, self.steps, self.fault, self.faults_left = repo, steps, fault, times
+        self.window = window
+        self.summaries = 0
+        self.refused = 0
         self.lock = threading.Lock()
         self.requests = []
         self.side_requests = 0
@@ -173,6 +199,12 @@ class Script:
     def answer(self, body, size):
         """The reply to one request, and the fault to serve in its place."""
         with self.lock:
+            if self.window and size // 4 > self.window:
+                self.refused += 1
+                return Reply(f"refused{self.refused}", text=""), "window"
+            if asks_for_summary(body):
+                self.summaries += 1
+                return Reply(f"summary{self.summaries}", text=SUMMARY), None
             tool = shell_tool(body)
             if tool is None:
                 self.side_requests += 1
@@ -194,7 +226,8 @@ class Script:
             step = len(steps_done(self.repo)) + 1
             if step > self.steps:
                 return Reply(request_id, text=FINAL_REPLY), None
-            arguments = json.dumps(SHELL_TOOLS[tool](f"echo {step} >> steps.log"))
+            command = f"echo {step} >> steps.log" + (f"; {FILLER}" if self.window else "")
+            arguments = json.dumps(SHELL_TOOLS[tool](command))
             reply = Reply(request_id, tool=tool, arguments=arguments)
             if self.fault and step == FAULT_STEP and self.faults_left:
                 self.faults_left -= 1
@@ -242,6 +275,19 @@ def make_handler(script):
                 return
             reply, fault = script.answer(json.loads(raw), len(raw))
             tokens = len(raw) // 4
+            if fault == "window":
+                if events is anthropic_events:
+                    self.whole(json.dumps({"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": f"prompt is too long: {tokens} tokens > {script.window} maximum",
+                    }}).encode(), status=400)
+                else:
+                    self.whole(encode([{"type": "response.failed", "response": {
+                        "id": f"resp_{reply.id}", "object": "response", "status": "failed",
+                        "error": {"code": "context_length_exceeded", "message":
+                                  "Your input exceeds the context window of this model. "
+                                  "Please adjust your input and try again."}}}]), "text/event-stream")
+                return
             if fault and fault.startswith("http-"):
                 status = int(fault.removeprefix("http-"))
                 kind = "rate_limit_error" if status == 429 else "api_error"
@@ -280,7 +326,7 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def socium(port, home):
+def socium(port, home, window):
     models = home / "models.toml"
     models.write_text(
         "[providers.mock]\n"
@@ -288,7 +334,7 @@ def socium(port, home):
         f'base_url = "http://127.0.0.1:{port}/anthropic"\n'
         "[[models]]\n"
         'alias = "mock"\nprovider = "mock"\nid = "mock-model"\n'
-        "context_window = 200000\nmax_output_tokens = 8000\n"
+        f"context_window = {window or 200_000}\nmax_output_tokens = {MAX_OUTPUT_TOKENS}\n"
     )
     config = home / "config.toml"
     config.write_text('[approval]\ncommands = "auto"\n')
@@ -296,11 +342,12 @@ def socium(port, home):
             "MODEL": "mock", "MOCK_API_KEY": KEY}, ["-p", PROMPT]
 
 
-def codex(port, home):
+def codex(port, home, window):
     codex_home = home / ".codex"
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(
         'model = "mock-model"\nmodel_provider = "mock"\n'
+        + (f"model_context_window = {window}\n" if window else "") +
         "[model_providers.mock]\n"
         f'name = "mock"\nbase_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
         'env_key = "MOCK_API_KEY"\nsupports_websockets = false\n'
@@ -309,12 +356,24 @@ def codex(port, home):
         "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", PROMPT]
 
 
-def dsh(port, home):
+def dsh(port, home, window):
+    patch = []
+    if window:
+        overlay = home / "window.patch.yml"
+        overlay.write_text(json.dumps([{"id": "llm-deepseek", "config": {
+            "maxTokens": MAX_OUTPUT_TOKENS,
+            "models": [{"id": "deepseek-flash", "contextWindow": window}],
+        }}, {"id": "compaction-basic", "config": {
+            # The default 65,536 is for a 1M window; dsh's documentation says
+            # to lower it for a small one. Compaction then starts at 80%.
+            "headroomTokens": 12_000,
+        }}]))
+        patch = ["--patch", str(overlay)]
     return {
         "DSH_HOME": str(home / ".dsh"), "DEEPSEEK_API_KEY": KEY,
         "DEEPSEEK_BASE_URL": f"http://127.0.0.1:{port}/anthropic",
         "DSH_PERMISSION_MODE": "danger-full-access",
-    }, ["--profile", "headless", PROMPT]
+    }, ["--profile", "headless", *patch, PROMPT]
 
 
 AGENTS = {"socium": socium, "codex": codex, "dsh": dsh}
@@ -322,6 +381,7 @@ AGENTS = {"socium": socium, "codex": codex, "dsh": dsh}
 
 def run_once(agent, binary, case):
     steps, fault, times = CASES[case]
+    window = WINDOWS.get(case)
     with tempfile.TemporaryDirectory(prefix="endurance-") as tmp:
         workdir = Path(tmp)
         repo, home = workdir / "repo", workdir / "home"
@@ -329,10 +389,10 @@ def run_once(agent, binary, case):
         home.mkdir()
         (repo / "README.md").write_text("# Release checklist\n")
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
-        script = Script(repo, steps, fault, times)
+        script = Script(repo, steps, fault, times, window)
         server = Server(("127.0.0.1", 0), make_handler(script))
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        extra, args = AGENTS[agent](server.server_address[1], home)
+        extra, args = AGENTS[agent](server.server_address[1], home, window)
         env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
                "XDG_CONFIG_HOME": str(home / ".config"), "TERM": "dumb", **extra}
         output = workdir / "output"
@@ -379,6 +439,8 @@ def run_once(agent, binary, case):
         "faults_served": times - script.faults_left,
         "requests": len(script.requests),
         "side_requests": script.side_requests,
+        "summaries": script.summaries,
+        "refused_over_window": script.refused,
         "request_bytes": sum(r["bytes"] for r in script.requests),
         "min_prefix_kept": round(min(kept), 4) if kept else None,
         "wall_ms": round(wall * 1000, 1),
