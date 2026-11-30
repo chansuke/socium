@@ -18,6 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import compare  # noqa: E402
+from test_meter import MeterTest  # noqa: E402, F401  (run with this file)
 
 BINARY = Path(os.environ.get("SOCIUM_BINARY", HERE.parent / "target" / "debug" / "socium"))
 
