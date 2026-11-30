@@ -74,6 +74,10 @@ impl App {
                     self.status = Some("Responding".to_string());
                 }
             }
+            AgentProgress::ReplyInterrupted { message } => {
+                self.pop_thinking_message();
+                self.push_message(Speaker::System, message);
+            }
             AgentProgress::ThinkingText { text } => {
                 if !text.is_empty() {
                     self.status = Some("Thinking".to_string());

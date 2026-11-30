@@ -10,7 +10,7 @@ read [Using Socium](usage.md) for how each feature behaves.
 
 | Feature | How a user reaches it | Code | Checked by |
 |---|---|---|---|
-| Ask and get an answer | Type in the composer and press Enter | `crates/tui/src/app.rs`, `crates/tui/src/agent_task.rs`, `crates/core/src/agent/turn.rs`, `crates/core/src/providers/` | `a_turn_prints_only_versioned_json_lines_and_its_result` |
+| Ask and get an answer | Type in the composer and press Enter | `crates/tui/src/app.rs`, `crates/tui/src/agent_task.rs`, `crates/core/src/agent/turn.rs`, `crates/core/src/providers/` | `crates/tui/scenarios/interrupted-reply.toml`, `a_turn_prints_only_versioned_json_lines_and_its_result`, `a_reply_that_breaks_off_is_asked_for_again_in_a_new_round` |
 | Composer editing | Typing, Shift+Enter or Alt+Enter for a new line, Up and Down for history, Esc and E | `crates/tui/src/app.rs`, `crates/tui/src/input_history.rs` | `crates/tui/scenarios/composer-modes.toml`, `crates/tui/scenarios/multiline-input.toml`, `crates/tui/scenarios/wide-text.toml` |
 | Slash commands | `/` in the composer | `crates/tui/src/slash_command.rs` | `crates/tui/scenarios/slash-commands.toml` |
 | Approvals | A prompt before a command, a commit, or a sensitive edit or read: allow once, allow for the session, or deny | `crates/core/src/approval.rs`, `crates/core/src/access.rs`, `crates/core/src/control.rs`, `crates/core/src/dispatch.rs`, `crates/tui/src/approval.rs` | `approvals_follow_the_model_of_answers_grants_and_cancellation`, `a_session_answer_grants_what_was_offered_and_nothing_else`, `arrows_move_the_choice_and_enter_confirms_it`, `a_call_that_needs_approval_is_refused_and_the_model_is_told_why` |

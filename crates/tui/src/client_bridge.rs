@@ -268,6 +268,11 @@ impl ProgressPublisher {
                 self.activity("responding", None);
                 json!({"type": "delta", "text": text})
             }
+            // The draft keeps what was shown until the turn's saved messages
+            // replace it, so the new reply starts in a paragraph of its own.
+            AgentProgress::ReplyInterrupted { message } => {
+                json!({"type": "delta", "text": format!("\n\n[{message}]\n\n")})
+            }
             AgentProgress::ToolCallRecorded(tool) => {
                 json!({"type": "tool", "message": entry(tool)})
             }

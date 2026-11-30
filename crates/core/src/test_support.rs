@@ -17,6 +17,8 @@ pub(crate) struct ScriptedProvider {
     /// out.
     pub(crate) recorded_sessions: Arc<Mutex<Vec<Option<String>>>>,
     pub(crate) supports_tools: bool,
+    /// Text streamed before each scripted error, as a reply that breaks off.
+    pub(crate) text_before_errors: Option<&'static str>,
 }
 
 impl ScriptedProvider {
@@ -26,6 +28,7 @@ impl ScriptedProvider {
             recorded_requests: Arc::default(),
             recorded_sessions: Arc::default(),
             supports_tools: true,
+            text_before_errors: None,
         }
     }
 }
@@ -64,7 +67,7 @@ impl Provider for ScriptedProvider {
         &self,
         _client: &reqwest::Client,
         request: &AgentMessageRequest<'_>,
-        _on_delta: &mut (dyn FnMut(ProviderEvent) + Send),
+        on_delta: &mut (dyn FnMut(ProviderEvent) + Send),
     ) -> Result<ProviderResponse, ProviderError> {
         let value = serde_json::to_value(request)?;
         if let Err(problem) = check_request(&value) {
@@ -76,7 +79,8 @@ impl Provider for ScriptedProvider {
             .lock()
             .unwrap()
             .push(request.session.map(str::to_string));
-        self.responses
+        let response = self
+            .responses
             .lock()
             .unwrap()
             .pop_front()
@@ -84,7 +88,16 @@ impl Provider for ScriptedProvider {
                 Err(ProviderError::Api(
                     "ScriptedProvider ran out of scripted responses".to_string(),
                 ))
-            })
+            });
+        if response.is_err()
+            && let Some(text) = self.text_before_errors
+        {
+            on_delta(ProviderEvent::TextDelta {
+                index: 0,
+                text: text.to_string(),
+            });
+        }
+        response
     }
 }
 
