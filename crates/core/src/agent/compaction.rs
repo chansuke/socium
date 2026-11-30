@@ -261,7 +261,7 @@ fn render_transcript_for_compaction(messages: &[Message]) -> String {
         };
         let detail = match &message.content {
             MessageContent::Text(text) => truncate_for_transcript(text, text_limit),
-            MessageContent::Blocks(blocks) => render_blocks_for_transcript(blocks),
+            MessageContent::Blocks(blocks) => render_blocks_for_transcript(blocks, text_limit),
         };
         if !detail.is_empty() {
             lines.push(format!("{label}: {detail}"));
@@ -274,11 +274,14 @@ fn render_transcript_for_compaction(messages: &[Message]) -> String {
     )
 }
 
-fn render_blocks_for_transcript(blocks: &[ContentBlock]) -> String {
+/// `text_limit` bounds the text blocks. A user message's are words added
+/// mid-turn beside the tool results, which carry requirements as a prompt
+/// does.
+fn render_blocks_for_transcript(blocks: &[ContentBlock], text_limit: usize) -> String {
     let mut parts = Vec::new();
 
     let text = extract_text(blocks);
-    let truncated = truncate_for_transcript(&text, COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS);
+    let truncated = truncate_for_transcript(&text, text_limit);
     if !truncated.is_empty() {
         parts.push(truncated);
     }
@@ -457,6 +460,31 @@ mod tests {
         assert!(lines[1].contains("characters omitted"), "{}", lines[1]);
         assert!(lines[2].chars().count() < 8_100);
         assert!(lines[2].contains("characters omitted"));
+    }
+
+    #[test]
+    fn words_added_mid_turn_get_the_room_of_a_prompt() {
+        let words = format!(
+            "{}and keep the public API unchanged.",
+            "word ".repeat(1_000)
+        );
+        let messages = vec![Message::user_blocks(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "output ".repeat(1_000),
+                is_error: None,
+            },
+            ContentBlock::Text {
+                text: format!("{}{words}", crate::constants::USER_STEERING_PREFIX),
+            },
+        ])];
+
+        let rendered = render_transcript_for_compaction(&messages);
+
+        assert!(rendered.contains(&words), "{rendered}");
+        // The result beside them is still cut.
+        let length = rendered.chars().count();
+        assert!(length < words.chars().count() + 800, "{length}");
     }
 
     #[test]
