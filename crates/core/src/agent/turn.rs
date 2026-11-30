@@ -150,6 +150,7 @@ where
                     "The context window filled during the tool loop (about {estimate} of {limit} tokens)"
                 ),
                 rounds_done: round,
+                estimate_scale: budget.estimate_scale,
             });
         }
         // Only a request that will be sent starts its round: one that does
