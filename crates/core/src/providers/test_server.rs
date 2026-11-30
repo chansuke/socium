@@ -76,9 +76,16 @@ pub(crate) async fn serve_hang_up() -> String {
     base_url
 }
 
-/// Reads one request, sends the headers of a chunked SSE response, and
-/// closes the connection before any of its body. Returns the base URL.
-pub(crate) async fn serve_headers_then_hang_up() -> String {
+/// Reads one request, sends the headers of a chunked SSE response and
+/// `body`, and closes the connection before the body's end. Returns the
+/// base URL.
+pub(crate) async fn serve_then_hang_up(body: &str) -> String {
+    let mut response =
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+            .to_string();
+    if !body.is_empty() {
+        response.push_str(&format!("{:x}\r\n{body}\r\n", body.len()));
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -89,11 +96,7 @@ pub(crate) async fn serve_headers_then_hang_up() -> String {
             .unwrap();
         let mut buffer = [0u8; 65536];
         let _ = socket.read(&mut buffer).await;
-        let _ = socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
-            )
-            .await;
+        let _ = socket.write_all(response.as_bytes()).await;
     });
     base_url
 }

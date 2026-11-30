@@ -221,7 +221,121 @@ mod tests {
     use super::*;
     use crate::conversation::Message;
     use crate::models::ModelRegistry;
-    use crate::providers::test_server::serve_once;
+    use crate::providers::test_server::{serve_once, serve_then_hang_up};
+    use serde_json::json;
+
+    /// A provider for a loopback server; `header` is a line of its
+    /// registry entry, or empty.
+    fn local_provider(wire: &str, base_url: &str, header: &str) -> Box<dyn Provider> {
+        let registry = ModelRegistry::from_toml(&format!(
+            "[providers.local]\nwire = \"{wire}\"\nbase_url = \"{base_url}\"\n{header}[[models]]\nalias = \"m\"\nprovider = \"local\"\nid = \"local-model\""
+        ))
+        .unwrap();
+        build_provider(
+            registry.provider("local").unwrap(),
+            registry.find("m").unwrap(),
+            &|_| None,
+        )
+        .unwrap()
+    }
+
+    /// What `wire` makes of `body` when the connection closes right after
+    /// it, before the end of the response.
+    async fn reply_cut_after(wire: &str, body: &str) -> Result<ProviderResponse, ProviderError> {
+        let base_url = serve_then_hang_up(body).await;
+        let messages = [Message::user_text("hi".into())];
+        local_provider(wire, &base_url, "")
+            .send_message(
+                &crate::test_support::http_client(),
+                &AgentMessageRequest::new("local-model", 10, &messages, &[]),
+                &mut |_| {},
+            )
+            .await
+    }
+
+    /// The events of a whole reply that says "done" and stops for `stop`,
+    /// the last one the event that ends it.
+    fn whole_reply(wire: &str, stop: &str) -> Vec<String> {
+        let events = match wire {
+            "anthropic" => vec![
+                json!({"type": "message_start", "message": {}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": stop}}),
+                json!({"type": "message_stop"}),
+            ],
+            "openai-chat" => vec![
+                json!({"choices": [{"index": 0, "delta": {"content": "done"}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": stop}]}),
+            ],
+            "openai-responses" => vec![
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message"}}),
+                json!({"type": "response.output_text.delta", "output_index": 0, "delta": "done"}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "content": [{"type": "output_text", "text": "done"}]}}),
+                json!({"type": stop, "response": {}}),
+            ],
+            _ => vec![
+                json!({"candidates": [{"content": {"parts": [{"text": "done"}]}}]}),
+                json!({"candidates": [{"finishReason": stop}]}),
+            ],
+        };
+        let mut events = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<Vec<_>>();
+        if wire == "openai-chat" {
+            events.push("data: [DONE]\n\n".into());
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_ended_before_its_body_broke_off_is_kept() {
+        for (wire, stop, refused) in [
+            ("anthropic", "end_turn", "refusal"),
+            ("openai-chat", "stop", "content_filter"),
+            (
+                "openai-responses",
+                "response.completed",
+                "response.incomplete",
+            ),
+            ("google", "STOP", "SAFETY"),
+        ] {
+            let events = whole_reply(wire, stop);
+            let whole = events.concat();
+            for rest in ["", "data: {\"ty", ": keep-al"] {
+                let reply = reply_cut_after(wire, &format!("{whole}{rest}")).await;
+                let content = reply.unwrap_or_else(|err| panic!("{wire}: {err}")).message;
+                assert_eq!(
+                    content.content,
+                    [crate::conversation::ContentBlock::Text {
+                        text: "done".into()
+                    }],
+                    "{wire}"
+                );
+            }
+
+            // Cut anywhere before the event that ends it, or inside that
+            // event, the reply is not whole and is asked for again.
+            let (end, start) = events.split_last().unwrap();
+            for cut in 0..=start.len() {
+                for part in ["", &end[..end.len() - 1]] {
+                    let body = format!("{}{part}", start[..cut].concat());
+                    let err = reply_cut_after(wire, &body).await.err();
+                    let err = err.unwrap_or_else(|| panic!("{wire} kept {body}"));
+                    assert!(err.is_retryable(), "{wire}: {err}");
+                }
+            }
+
+            // One that ended for a reason that keeps it from being used is
+            // still refused.
+            let body = whole_reply(wire, refused).concat();
+            let err = reply_cut_after(wire, &body).await.err();
+            let err = err.unwrap_or_else(|| panic!("{wire} kept {body}"));
+            assert!(!err.is_retryable(), "{wire}: {err}");
+        }
+    }
 
     /// The request every wire sends to a loopback server, as received.
     async fn received(wire: &str, session_header: Option<&str>, session: Option<&str>) -> String {
@@ -229,16 +343,7 @@ mod tests {
         let header = session_header
             .map(|name| format!("session_header = \"{name}\"\n"))
             .unwrap_or_default();
-        let registry = ModelRegistry::from_toml(&format!(
-            "[providers.local]\nwire = \"{wire}\"\nbase_url = \"{base_url}\"\n{header}[[models]]\nalias = \"m\"\nprovider = \"local\"\nid = \"local-model\""
-        ))
-        .unwrap();
-        let provider = build_provider(
-            registry.provider("local").unwrap(),
-            registry.find("m").unwrap(),
-            &|_| None,
-        )
-        .unwrap();
+        let provider = local_provider(wire, &base_url, &header);
         let messages = [Message::user_text("hi".into())];
         let request = AgentMessageRequest::new("local-model", 10, &messages, &[]);
         let request = match session {

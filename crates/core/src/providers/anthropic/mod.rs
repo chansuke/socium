@@ -4,7 +4,7 @@ mod stream;
 use crate::conversation::AgentMessageRequest;
 use crate::models::{AuthScheme, ModelConfig, ModelFeatures, ProviderConfig};
 use crate::providers::error::{ProviderError, api_error};
-use crate::providers::sse::SseParser;
+use crate::providers::sse::read_events;
 use crate::providers::{
     Provider, ProviderCapabilities, ProviderEvent, ProviderKind, ProviderResponse,
 };
@@ -152,7 +152,7 @@ impl Provider for AnthropicProvider {
         request: &AgentMessageRequest<'_>,
         on_delta: &mut (dyn FnMut(ProviderEvent) + Send),
     ) -> Result<ProviderResponse, ProviderError> {
-        let mut response = self
+        let response = self
             .build_request(client, request)?
             .send()
             .await
@@ -161,29 +161,16 @@ impl Provider for AnthropicProvider {
             return Err(api_error(&self.name, response).await);
         }
 
-        let mut parser = SseParser::default();
         let mut builder = StreamingMessageBuilder::default();
         let mut forward = |event: ProviderEvent| on_delta(event);
-
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(crate::providers::error::transport)?
-        {
-            for event in parser.push(&chunk)? {
-                forward(ProviderEvent::Raw {
-                    json: stream::displayable_raw_event(&event),
-                });
-                builder.apply_event(&event, &mut forward)?;
-            }
-        }
-
-        if let Some(event) = parser.finish()? {
+        read_events(response, |event| {
             forward(ProviderEvent::Raw {
-                json: stream::displayable_raw_event(&event),
+                json: stream::displayable_raw_event(event),
             });
-            builder.apply_event(&event, &mut forward)?;
-        }
+            builder.apply_event(event, &mut forward)?;
+            Ok(builder.ended())
+        })
+        .await?;
 
         let streamed_text = builder.streamed_text;
         let usage = builder.usage;
@@ -411,7 +398,7 @@ mod timeout_tests {
 
     #[tokio::test]
     async fn a_connection_closed_after_the_headers_is_retried() {
-        let base_url = crate::providers::test_server::serve_headers_then_hang_up().await;
+        let base_url = crate::providers::test_server::serve_then_hang_up("").await;
         let client = crate::http_client(Duration::from_secs(5), Duration::from_secs(1)).unwrap();
         let err = send(&base_url, &client).await.err().unwrap();
         assert!(err.is_retryable(), "{err}");

@@ -51,6 +51,11 @@ pub(super) struct ResponsesStreamBuilder {
 }
 
 impl ResponsesStreamBuilder {
+    /// Whether `response.completed` or `response.incomplete` arrived.
+    pub(super) fn ended(&self) -> bool {
+        self.outcome.is_some()
+    }
+
     pub(super) fn apply_event(
         &mut self,
         data: &str,
