@@ -76,6 +76,28 @@ pub(crate) async fn serve_hang_up() -> String {
     base_url
 }
 
+/// Reads one request, sends the headers of a chunked SSE response, and
+/// closes the connection before any of its body. Returns the base URL.
+pub(crate) async fn serve_headers_then_hang_up() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = tokio::time::timeout(WATCHDOG, listener.accept())
+            .await
+            .expect("the client never connected to the test server")
+            .unwrap();
+        let mut buffer = [0u8; 65536];
+        let _ = socket.read(&mut buffer).await;
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+            )
+            .await;
+    });
+    base_url
+}
+
 /// Serves one SSE response whose events arrive with the given delays, then
 /// closes. Returns the base URL.
 pub(crate) async fn serve_paced(events: Vec<(std::time::Duration, String)>) -> String {
