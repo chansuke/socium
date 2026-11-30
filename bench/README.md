@@ -72,22 +72,30 @@ bytes is real.
 
 `endurance.py` checks whether Socium, Codex, and dsh
 ([deepseek-harness](https://github.com/shiguredo/deepseek-harness)) carry one
-scripted turn to its end: up to 150 tool rounds, HTTP errors, streams that
-break, and tool calls the model got wrong.
+scripted turn to its end: up to 250 tool rounds, HTTP errors, streams that
+break, tool calls the model got wrong, and a history longer than the context
+window.
 
 ```sh
 python3 bench/endurance.py socium:base=base/bin/socium \
   socium:head=head/bin/socium --repeat 3 --out endurance.json
 ```
 
-Each step appends its number to `steps.log`, and the model chooses the next
-step from that file. A run passes only when the agent exits 0, every step ran
-once and in order, every planned fault was served, and the final reply was
-printed. The top of the file describes the rules.
+Each step appends its number to `steps.log` and prints a marker. The model
+picks the next step from the last marker in the history it is sent. If an
+agent runs a command and loses its result, the model asks for that step
+again, and the step that ran twice fails the run. A run also fails when a
+request holds neither the prompt nor the summary. The top of the file lists
+all the rules.
+
+`rounds-250` is past Socium's limit of 200 rounds in a turn, which is there
+to stop a model that never stops calling tools, so Socium fails it.
 
 Codex and dsh run with their own sandboxes off, so run them in a container
 without network access. The wall times also cover each agent's retry delays,
-and agents run in different places cannot be compared by time.
+and agents run in different places cannot be compared by time. The check says
+nothing about how well an agent codes; see
+[Comparing harnesses](../evals/README.md#comparing-harnesses) for that.
 
 ## Other agents
 
