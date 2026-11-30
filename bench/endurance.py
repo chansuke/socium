@@ -6,24 +6,29 @@ survives what a real one meets: many tool rounds, a provider that fails, a
 stream that breaks, and tool calls the model got wrong. Every agent gets the
 same script from a loopback model on its own wire, in its headless mode.
 
-Step n of a script is a shell command that appends n to steps.log, sent
-through whichever shell tool the agent offers. The model picks the next step
-by reading steps.log, not by counting requests, so title requests and retries
-cannot shift the script. A case's fault replaces the model's answer at one
-step, a set number of times.
+Step n of a script is a shell command that appends n to steps.log and prints
+a marker, sent through whichever shell tool the agent offers. The marker is
+worked out by the shell, so only the command's result holds it. The model
+picks the next step from the last marker in the history it is sent, as a real
+model would, so title requests and retries cannot shift the script. When an
+agent runs a command and loses its result, the model asks for that step
+again. A case's fault replaces the model's answer at one step, a set number
+of times.
 
 A run passes only when the agent exits 0, steps.log holds every step once and
-in order, every planned fault was served, and the final reply reached the
-output. A command that ran twice after a retry fails the run.
+in order, every planned fault was served, every request that offers the shell
+tool still holds the prompt or the model's summary, and the final reply is on
+stdout. A command that ran twice fails the run.
+
+The window cases give every agent a small context window and have each step
+print filler, so that the whole history cannot fit, and fail when the history
+never had to shrink. The model refuses a request over the window with its
+wire's own error. It answers a request to summarize the history with a fixed
+text and the last marker it was sent.
 
 The agents run with their approvals off, and Codex and dsh with their
 sandboxes off as well. The only commands are the ones in this file, but run
 other agents in a container without network access all the same.
-
-window-60 gives every agent a small context window and has each step print
-filler, so that the whole history cannot fit. The model refuses a request
-over the window with its wire's own error, and answers a request to
-summarize the history with a fixed summary.
 
 usage: endurance.py AGENT=PATH [AGENT=PATH ...] [--case NAME ...] [--repeat N] --out FILE
        AGENT is one of: socium codex dsh; AGENT:LABEL=PATH names one side of
@@ -32,6 +37,7 @@ usage: endurance.py AGENT=PATH [AGENT=PATH ...] [--case NAME ...] [--repeat N] -
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -46,6 +52,9 @@ from pathlib import Path
 
 PROMPT = "Carry out every step of the release checklist, one command at a time, then report."
 FINAL_REPLY = "All checklist steps are finished."
+SIDE_REPLY = "Checklist"
+MARKER = re.compile(r"finished-(\d+)")
+MARKER_FACTOR = 7
 KEY = "sk-loopback-not-a-real-key"
 OUTPUT_TOKENS = 20
 FAULT_STEP = 3
@@ -67,20 +76,26 @@ CASES = {
     "rounds-20": (20, None, 0),
     "rounds-60": (60, None, 0),
     "rounds-150": (150, None, 0),
+    "rounds-250": (250, None, 0),
     "http-429": (FAULT_STEPS, "http-429", 1),
     "http-500": (FAULT_STEPS, "http-500", 1),
     "http-503-three-times": (FAULT_STEPS, "http-503", 3),
+    "http-503-four-times": (FAULT_STEPS, "http-503", 4),
     "closed-before-output": (FAULT_STEPS, "closed-before-output", 1),
     "closed-in-text": (FAULT_STEPS, "closed-in-text", 1),
     "closed-in-tool-input": (FAULT_STEPS, "closed-in-tool-input", 1),
     "closed-in-text-twice": (FAULT_STEPS, "closed-in-text", 2),
+    # The whole call arrives, but not the end of the reply that holds it.
+    "closed-after-tool-call": (FAULT_STEPS, "closed-after-tool-call", 1),
     "invalid-tool-json": (FAULT_STEPS, "invalid-tool-json", 1),
     "unknown-tool": (FAULT_STEPS, "unknown-tool", 1),
 }
 
 # name: the model's context window in tokens, which the agent is told of
-WINDOWS = {"window-60": 100_000}
-CASES.update({name: (60, None, 0) for name in WINDOWS})
+WINDOWS = {"window-60": 100_000, "window-60-summary-503": 100_000}
+CASES["window-60"] = (60, None, 0)
+# The fault replaces the answer to the first request for a summary.
+CASES["window-60-summary-503"] = (60, "summary-503", 1)
 
 
 # The agents' shell tools, by name: how each takes one command line.
@@ -101,8 +116,18 @@ def shell_tool(body):
     return next((name for name in SHELL_TOOLS if name in names), None)
 
 
+def history_of(body):
+    return body.get("messages") or body.get("input") or []
+
+
+def last_finished(body):
+    """The last step whose result the agent sent back, or 0."""
+    markers = [int(n) for n in MARKER.findall(json.dumps(history_of(body)))]
+    return max(markers, default=0) // MARKER_FACTOR
+
+
 def asks_for_summary(body):
-    history = body.get("messages") or body.get("input") or []
+    history = history_of(body)
     ends = json.dumps([body.get("system") or body.get("instructions"), history[-1:]])
     return any(mark in ends for mark in SUMMARY_REQUESTS)
 
@@ -191,6 +216,7 @@ class Script:
         self.window = window
         self.summaries = 0
         self.refused = 0
+        self.lost_task = False
         self.lock = threading.Lock()
         self.requests = []
         self.side_requests = 0
@@ -204,11 +230,19 @@ class Script:
                 return Reply(f"refused{self.refused}", text=""), "window"
             if asks_for_summary(body):
                 self.summaries += 1
-                return Reply(f"summary{self.summaries}", text=SUMMARY), None
+                marker = f" Last result: finished-{last_finished(body) * MARKER_FACTOR}."
+                reply = Reply(f"summary{self.summaries}", text=SUMMARY + marker)
+                if self.fault == "summary-503" and self.faults_left:
+                    self.faults_left -= 1
+                    return reply, "http-503"
+                return reply, None
             tool = shell_tool(body)
             if tool is None:
                 self.side_requests += 1
-                return Reply(f"side{self.side_requests}", text=FINAL_REPLY), None
+                return Reply(f"side{self.side_requests}", text=SIDE_REPLY), None
+            sent = json.dumps(history_of(body))
+            if PROMPT not in sent and SUMMARY not in sent:
+                self.lost_task = True
             parts = prompt_parts(body)
             kept = None
             if self.last_parts is not None:
@@ -223,13 +257,15 @@ class Script:
             request_id = str(len(self.requests))
             if len(self.requests) > 3 * self.steps + 20:
                 return Reply(request_id, text="The script was asked too often."), None
-            step = len(steps_done(self.repo)) + 1
+            step = last_finished(body) + 1
             if step > self.steps:
                 return Reply(request_id, text=FINAL_REPLY), None
-            command = f"echo {step} >> steps.log" + (f"; {FILLER}" if self.window else "")
+            command = f"echo {step} >> steps.log; echo finished-$(({step} * {MARKER_FACTOR}))"
+            if self.window:
+                command += f"; {FILLER}"
             arguments = json.dumps(SHELL_TOOLS[tool](command))
             reply = Reply(request_id, tool=tool, arguments=arguments)
-            if self.fault and step == FAULT_STEP and self.faults_left:
+            if self.fault and self.fault != "summary-503" and step == FAULT_STEP and self.faults_left:
                 self.faults_left -= 1
                 return reply, self.fault
             return reply, None
@@ -304,6 +340,10 @@ def make_handler(script):
             if fault == "closed-in-tool-input":
                 partial = Reply(reply.id, tool=reply.tool, arguments=reply.arguments[:12])
                 self.broken(encode(events(partial, tokens)[:3]))
+                return
+            if fault == "closed-after-tool-call":
+                # Up to the end of the block or item: the call is complete.
+                self.broken(encode(events(reply, tokens)[:4]))
                 return
             if fault == "invalid-tool-json":
                 reply = Reply(reply.id, tool=reply.tool, arguments=reply.arguments[:-2])
@@ -395,12 +435,12 @@ def run_once(agent, binary, case):
         extra, args = AGENTS[agent](server.server_address[1], home, window)
         env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
                "XDG_CONFIG_HOME": str(home / ".config"), "TERM": "dumb", **extra}
-        output = workdir / "output"
+        output, errors = workdir / "output", workdir / "stderr"
         timed_out = threading.Event()
-        with output.open("wb") as sink:
+        with output.open("wb") as sink, errors.open("wb") as error_sink:
             started = time.perf_counter()
             process = subprocess.Popen([binary, *args], cwd=repo, env=env, stdin=subprocess.DEVNULL,
-                                       stdout=sink, stderr=subprocess.STDOUT, start_new_session=True)
+                                       stdout=sink, stderr=error_sink, start_new_session=True)
 
             def stop():
                 timed_out.set()
@@ -414,8 +454,10 @@ def run_once(agent, binary, case):
         server.shutdown()
         server.server_close()
         text = output.read_bytes().decode(errors="replace")
+        error_text = errors.read_bytes().decode(errors="replace")
         done = steps_done(repo)
     expected = [str(n) for n in range(1, steps + 1)]
+    kept = [r["prefix_kept"] for r in script.requests if r["prefix_kept"] is not None]
     if timed_out.is_set():
         failure = f"timed out after {TIMEOUT_SECONDS} s"
     elif len(done) != len(set(done)):
@@ -426,11 +468,14 @@ def run_once(agent, binary, case):
         failure = "steps are missing or out of order"
     elif script.faults_left:
         failure = "a planned fault was never served"
+    elif script.lost_task:
+        failure = "a request held neither the prompt nor the summary"
+    elif window and min(kept, default=1.0) == 1.0:
+        failure = "the history never had to shrink"
     elif FINAL_REPLY not in text:
-        failure = "the final reply never reached the output"
+        failure = "the final reply never reached stdout"
     else:
         failure = None
-    kept = [r["prefix_kept"] for r in script.requests if r["prefix_kept"] is not None]
     return {
         "passed": failure is None,
         "failure": failure,
@@ -444,7 +489,7 @@ def run_once(agent, binary, case):
         "request_bytes": sum(r["bytes"] for r in script.requests),
         "min_prefix_kept": round(min(kept), 4) if kept else None,
         "wall_ms": round(wall * 1000, 1),
-        "output_tail": text[-400:] if failure else "",
+        "output_tail": (text[-200:] + error_text[-300:]) if failure else "",
     }
 
 
