@@ -3060,6 +3060,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turns_after_one_that_took_added_words_go_on_before_and_after_a_restart() {
+        let workspace = make_temp_dir("steering_next_turn");
+        let provider = ScriptedProvider::new(vec![
+            Ok(crate::providers::ProviderResponse {
+                message: crate::conversation::AgentMessageResponse {
+                    content: vec![ContentBlock::ToolUse {
+                        id: "l1".into(),
+                        name: "list_files".into(),
+                        input: json!({}),
+                    }],
+                    ..Default::default()
+                },
+                streamed_text: false,
+                usage: None,
+            }),
+            Ok(text_provider_response("Done, README too.", None)),
+            Ok(text_provider_response("Second answer.", None)),
+        ]);
+        let mut service =
+            service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+        service.task_control().steer("also check the README".into());
+        service.submit("look around".into()).await.unwrap();
+        let after_first = service.messages.clone();
+
+        let reply = service.submit("and now?".into()).await.unwrap();
+
+        assert_eq!(reply.text, "Second answer.");
+        assert_eq!(service.messages[..after_first.len()], after_first[..]);
+        drop(service);
+
+        let provider = ScriptedProvider::new(vec![Ok(text_provider_response("Third.", None))]);
+        let mut restarted =
+            service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+        restarted.restore_state().unwrap();
+        assert_eq!(restarted.messages[..after_first.len()], after_first[..]);
+        assert_eq!(
+            restarted.submit("once more".into()).await.unwrap().text,
+            "Third."
+        );
+    }
+
+    #[tokio::test]
     async fn words_added_to_a_turn_that_ends_without_tools_are_left_for_the_next() {
         let workspace = make_temp_dir("steering_left");
         let provider = ScriptedProvider::new(vec![Ok(text_provider_response("hi", None))]);
