@@ -1459,23 +1459,14 @@ fn finished_rounds(activity: &[ActivityEvent]) -> Vec<usize> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
-    let root = tempfile::tempdir().unwrap();
-    // Twenty results cannot shrink below 2,000 characters each.
-    let reads = large_reads(root.path(), 20, 20_000);
-    let (mut agent, requests) = scripted_agent(
-        root.path(),
-        vec![
-            Ok(reads),
-            Ok(text_provider_response(
-                "1. User request: earlier work",
-                None,
-            )),
-            Ok(text_provider_response("continuing", None)),
-        ],
-        10_000,
-    );
+/// An agent whose earlier turns nearly fill its window, so a round of
+/// twenty large reads, which cannot shrink below 2,000 characters each,
+/// fills it.
+fn nearly_full_agent(
+    root: &std::path::Path,
+    responses: Vec<Result<ProviderResponse, ProviderError>>,
+) -> (AgentService, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let (mut agent, requests) = scripted_agent(root, responses, 10_000);
     agent.active_model.context_window = Some(60_000);
     // Earlier turns hold most of the 50k-token budget, about 210k
     // characters at the estimate's 4.2 per token for this model name.
@@ -1489,6 +1480,24 @@ async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
                 text: "x".repeat(90_000),
             }]));
     }
+    (agent, requests)
+}
+
+#[tokio::test]
+async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
+    let root = tempfile::tempdir().unwrap();
+    let reads = large_reads(root.path(), 20, 20_000);
+    let (mut agent, requests) = nearly_full_agent(
+        root.path(),
+        vec![
+            Ok(reads),
+            Ok(text_provider_response(
+                "1. User request: earlier work",
+                None,
+            )),
+            Ok(text_provider_response("continuing", None)),
+        ],
+    );
     let mut requested = Vec::new();
     let mut activity = Vec::new();
     let reply = agent
@@ -1512,6 +1521,86 @@ async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
     // The question, the reads, their results and the answer, after the four
     // earlier messages: the raw history keeps every one, once.
     assert_eq!(agent.messages.len(), 4 + 4);
+}
+
+/// A request whose last requirement is past what a summary line keeps.
+fn long_request() -> String {
+    format!(
+        "{}Finally, keep the public API unchanged.",
+        "Rename the parser module. ".repeat(80)
+    )
+}
+
+#[tokio::test]
+async fn the_current_request_survives_every_compaction_of_its_turn_and_a_restart() {
+    for summary_works in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let prompt = long_request();
+        let summary = || {
+            if summary_works {
+                Ok(text_provider_response("1. User request: rename", None))
+            } else {
+                Err(ProviderError::Api("compaction model down".into()))
+            }
+        };
+        let (mut agent, requests) = nearly_full_agent(
+            root.path(),
+            vec![
+                Ok(large_reads(root.path(), 20, 20_000)),
+                summary(),
+                Ok(large_reads(root.path(), 20, 20_000)),
+                summary(),
+                Ok(text_provider_response("done", None)),
+            ],
+        );
+
+        agent.submit(prompt.clone()).await.unwrap();
+
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 5);
+        for after_compaction in [&sent[2], &sent[4]] {
+            let first = after_compaction["messages"][0].to_string();
+            assert!(first.contains(&prompt), "{summary_works}: {first}");
+            // The conversation's first request stays beside it.
+            assert!(first.contains("question 0"), "{summary_works}: {first}");
+        }
+        drop(agent);
+
+        let (mut restarted, requests) = scripted_agent(
+            root.path(),
+            vec![Ok(text_provider_response("continued", None))],
+            10_000,
+        );
+        restarted.active_model.context_window = Some(60_000);
+        restarted.restore_state().unwrap();
+        restarted.submit("go on".into()).await.unwrap();
+        let first = requests.lock().unwrap()[0]["messages"][0].to_string();
+        assert!(first.contains(&prompt), "{summary_works}: {first}");
+    }
+}
+
+#[tokio::test]
+async fn trimming_the_context_keeps_the_latest_request_it_covers() {
+    let root = tempfile::tempdir().unwrap();
+    let prompt = long_request();
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![Ok(text_provider_response("done", None))],
+        10_000,
+    );
+    agent.active_model.context_window = Some(60_000);
+    let answer = |text: String| Message::assistant_blocks(vec![ContentBlock::Text { text }]);
+    agent.messages = vec![
+        Message::user_text("question 0".into()),
+        answer("answer 0".into()),
+        Message::user_text(prompt.clone()),
+        answer("x".repeat(300_000)),
+    ];
+
+    agent.submit("go on".into()).await.unwrap();
+
+    let first = requests.lock().unwrap()[0]["messages"][0].to_string();
+    assert!(first.contains(&prompt), "{first}");
 }
 
 #[tokio::test]

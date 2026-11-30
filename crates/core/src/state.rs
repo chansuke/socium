@@ -184,29 +184,84 @@ pub(crate) struct ConversationSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_valid_from: Option<usize>,
     /// The user's first message, kept word for word (up to
-    /// `MAX_FIRST_REQUEST_CHARACTERS`) beside the summary, so its later
+    /// `MAX_KEPT_REQUEST_CHARACTERS`) beside the summary, so its later
     /// requirements survive any number of compactions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_request: Option<String>,
+    /// The user's last message among the covered ones, kept the same way
+    /// when it is not the first: a turn's request can be covered while the
+    /// turn still runs. Only the covered messages decide it, so what is
+    /// sent for a summary stays the same until the cut moves. State saved
+    /// before the field existed lacks it; loading fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_request: Option<String>,
 }
 
 impl ConversationSummary {
-    /// The first request of `messages`, for a summary that does not have
-    /// one yet.
-    pub(crate) fn first_request_of(messages: &[crate::conversation::Message]) -> Option<String> {
-        use crate::conversation::{MessageContent, Role};
-        let text = messages
-            .iter()
-            .find_map(|message| match (&message.role, &message.content) {
-                (Role::User, MessageContent::Text(text)) => Some(text.trim()),
-                _ => None,
-            })?;
-        Some(crate::conversation::elide_tool_output(
+    /// A summary whose `text` stands for the first `covered_messages` of
+    /// `messages`, following `previous` when it extends one.
+    pub(crate) fn covering(
+        messages: &[Message],
+        covered_messages: usize,
+        text: String,
+        previous: Option<&Self>,
+    ) -> Self {
+        let covered = &messages[..covered_messages];
+        Self {
+            covered_messages,
             text,
-            crate::constants::MAX_FIRST_REQUEST_CHARACTERS,
-            "from the first request",
-        ))
+            // Everything so far was produced against the replaced history.
+            thinking_valid_from: Some(messages.len()),
+            first_request: previous
+                .and_then(|summary| summary.first_request.clone())
+                .or_else(|| {
+                    let first = requests(covered).next()?;
+                    Some(kept_request(first, "from the first request"))
+                }),
+            latest_request: Self::latest_request_of(covered),
+        }
     }
+
+    /// Adds what a summary saved before its fields existed lacks, and
+    /// returns whether anything was. `messages` is the whole history. Such
+    /// state cannot say which thinking followed the summary as it is sent
+    /// now, so none saved so far is sent back.
+    pub(crate) fn fill_in_missing(&mut self, messages: &[Message]) -> bool {
+        let mut filled = self.thinking_valid_from.is_none();
+        if self.latest_request.is_none() {
+            let covered = self.covered_messages.min(messages.len());
+            self.latest_request = Self::latest_request_of(&messages[..covered]);
+            filled |= self.latest_request.is_some();
+        }
+        if filled {
+            self.thinking_valid_from = Some(messages.len());
+        }
+        filled
+    }
+
+    fn latest_request_of(covered: &[Message]) -> Option<String> {
+        let latest = requests(covered).skip(1).last()?;
+        Some(kept_request(latest, "from the latest request"))
+    }
+}
+
+/// The user's own messages in `messages`, oldest first.
+fn requests(messages: &[Message]) -> impl Iterator<Item = &str> {
+    use crate::conversation::{MessageContent, Role};
+    messages
+        .iter()
+        .filter_map(|message| match (&message.role, &message.content) {
+            (Role::User, MessageContent::Text(text)) => Some(text.trim()),
+            _ => None,
+        })
+}
+
+fn kept_request(request: &str, why: &str) -> String {
+    crate::conversation::elide_tool_output(
+        request,
+        crate::constants::MAX_KEPT_REQUEST_CHARACTERS,
+        why,
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -667,14 +722,22 @@ mod tests {
                     text(),
                     prop::option::of(any::<usize>()),
                     prop::option::of(text()),
+                    prop::option::of(text()),
                 )
                     .prop_map(
-                        |(covered_messages, text, thinking_valid_from, first_request)| {
+                        |(
+                            covered_messages,
+                            text,
+                            thinking_valid_from,
+                            first_request,
+                            latest_request,
+                        )| {
                             ConversationSummary {
                                 covered_messages,
                                 text,
                                 thinking_valid_from,
                                 first_request,
+                                latest_request,
                             }
                         },
                     ),

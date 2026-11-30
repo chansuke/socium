@@ -156,6 +156,9 @@ pub(crate) fn run_subagent<'a>(
                 // from another model stays in the record; the turn sends
                 // only what the current model can read.
                 repair_incomplete_tools(&mut record.messages);
+                if let Some(summary) = &mut record.summary_state.summary {
+                    summary.fill_in_missing(&record.messages);
+                }
                 record
             }
             None => {
@@ -1939,6 +1942,84 @@ mod tests {
             "{report}"
         );
         assert_eq!(record(&service, "agent-1")["status"], "finished");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_subagent_keeps_its_current_task_when_its_window_fills() {
+        use super::record::{SubagentRecord, SubagentStatus};
+        use crate::conversation::Message;
+        let workspace = make_temp_dir("subagent_task_kept");
+        std::fs::write(
+            workspace.path().join("big.txt"),
+            format!("{}\n", "w".repeat(99)).repeat(1_000),
+        )
+        .unwrap();
+        let mut saved = SubagentRecord::new("agent-1".into(), "explorer", "d", "test");
+        saved.messages = vec![
+            Message::user_text("List the files".into()),
+            Message::assistant_blocks(vec![ContentBlock::Text {
+                text: "big.txt".into(),
+            }]),
+        ];
+        saved.status = SubagentStatus::Finished;
+        saved.runs = 1;
+        let task = format!(
+            "{}Report only the line count.",
+            "Compare big.txt with its copy. ".repeat(40)
+        );
+        let resume_on_small = |prompt: &str| {
+            calls(&[(
+                "agent-2",
+                "agent",
+                json!({"description": "Compare", "prompt": prompt, "agent_type": "explorer", "model": "small", "resume": "agent-1"}),
+            )])
+        };
+        let read = |id| (id, "read_file", json!({"path": "big.txt"}));
+        let (catalog, child_requests, summary_requests) = small_window_models(
+            vec![
+                calls(&[read("read-1")]),
+                calls(&[read("read-2")]),
+                calls(&[read("read-3"), read("read-4"), read("read-5")]),
+                text("1000 lines"),
+                text("Yes."),
+            ],
+            vec![Err(ProviderError::Api("compaction model down".into()))],
+        );
+        let (mut service, _) = scripted(
+            workspace.path(),
+            vec![
+                resume_on_small(&task),
+                text("Done."),
+                resume_on_small("Are you sure?"),
+                text("Done."),
+            ],
+        );
+        service.install_subagents(catalog);
+        saved.save(workspace.path(), service.session_id()).unwrap();
+        let first_message = |request: usize| {
+            child_requests.lock().unwrap()[request]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        service.submit("Compare them".into()).await.unwrap();
+
+        assert_eq!(summary_requests.lock().unwrap().len(), 1);
+        let first = first_message(3);
+        assert!(first.contains(&task), "{first}");
+        assert!(first.contains("List the files"), "{first}");
+
+        // A record saved before the task was kept gets it when resumed.
+        let mut old = record(&service, "agent-1");
+        old["summary_state"]["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("latest_request");
+        std::fs::write(record_path(&service, "agent-1"), old.to_string()).unwrap();
+        service.submit("Check it".into()).await.unwrap();
+        let first = first_message(4);
+        assert!(first.contains(&task), "{first}");
     }
 
     #[tokio::test]

@@ -1472,13 +1472,8 @@ impl AgentService {
                 "Summary coverage exceeds conversation history; original state preserved",
             ));
         }
-        // State saved before the boundary was recorded cannot say which kept
-        // turns came after the summary, so none of their thinking is resent.
-        if let Some(summary) = &mut self.summary_state.summary
-            && summary.thinking_valid_from.is_none()
-        {
-            summary.thinking_valid_from = Some(self.messages.len());
-            repaired = true;
+        if let Some(summary) = &mut self.summary_state.summary {
+            repaired |= summary.fill_in_missing(&self.messages);
         }
         *self.session_usage.lock().unwrap_or_else(|e| e.into_inner()) = SessionUsage::default();
         Ok(repaired)
@@ -3653,6 +3648,56 @@ mod tests {
             let request = requests.lock().unwrap()[0].clone();
             assert!(sent_thinking(&request).is_empty());
             assert_tool_pairs(&request);
+        }
+
+        #[tokio::test]
+        async fn a_summary_saved_without_the_latest_request_gets_it_back() {
+            let workspace = make_temp_dir("latest_request_restart");
+            let (mut service, _) = scripted(
+                workspace.path(),
+                vec![
+                    Ok(text_provider_response("1. User request: summary", None)),
+                    response(thinking_then_text("sig-new")),
+                ],
+                history(8),
+                None,
+            );
+            // Covers the first four turns, whose latest request is the
+            // fourth.
+            assert_eq!(service.compact().await.unwrap().covered_messages, 16);
+            service.submit("next".into()).await.unwrap();
+            let path = service.conversation_path();
+            drop(service);
+            let mut old: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            old["summary_state"]["summary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("latest_request");
+            std::fs::write(&path, old.to_string()).unwrap();
+
+            let (mut restarted, requests) = scripted(
+                workspace.path(),
+                vec![
+                    response(thinking_then_text("sig-after")),
+                    response(thinking_then_text("sig-last")),
+                ],
+                Vec::new(),
+                None,
+            );
+            restarted.restore_state().unwrap();
+            restarted.submit("after restart".into()).await.unwrap();
+            restarted.submit("again".into()).await.unwrap();
+
+            let requests = requests.lock().unwrap();
+            let summary = requests[0]["messages"][0].to_string();
+            assert!(summary.contains("request 0"), "{summary}");
+            assert!(summary.contains("request 3"), "{summary}");
+            // The saved thinking was produced after a summary without it,
+            // so only what comes after it goes back, with the same summary.
+            assert!(sent_thinking(&requests[0]).is_empty());
+            assert_eq!(sent_thinking(&requests[1]), ["sig-after"]);
+            assert_eq!(requests[1]["messages"][0], requests[0]["messages"][0]);
         }
     }
 
