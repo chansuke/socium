@@ -1523,6 +1523,55 @@ async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
     assert_eq!(agent.messages.len(), 4 + 4);
 }
 
+#[tokio::test]
+async fn cancelling_a_compaction_ends_the_turn_and_leaves_the_summary_alone() {
+    for mid_turn in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let reads = large_reads(root.path(), 20, 20_000);
+        let (mut agent, _) = nearly_full_agent(root.path(), vec![Ok(reads)]);
+        agent.compaction_provider = Some(Box::new(WaitingProvider));
+        if !mid_turn {
+            // The history no longer fits, and the last request says so.
+            agent.active_model.context_window = Some(40_000);
+            agent.last_measured_usage = Some(crate::providers::TokenUsage {
+                input_tokens: 30_000,
+                ..Default::default()
+            });
+        }
+        let control = agent.task_control();
+        let mut activity = Vec::new();
+
+        let result = agent
+            .submit_with_progress("read all".into(), |event| match event {
+                AgentProgress::CompactionStarted => control.cancel(),
+                AgentProgress::Activity(event) => activity.push(event),
+                _ => {}
+            })
+            .await;
+
+        assert!(matches!(result, Err(AgentError::Cancelled)), "{mid_turn}");
+        assert_eq!(agent.summary_state.summary, None, "{mid_turn}");
+        let saved: ConversationState =
+            crate::state::load_json_file(&agent.conversation_path()).unwrap();
+        assert_eq!(saved.summary_state.unwrap().summary, None, "{mid_turn}");
+        assert_eq!(saved.messages, agent.messages);
+        let warnings = activity
+            .iter()
+            .filter(|event| matches!(event.kind, ActivityKind::Warning { .. }))
+            .collect::<Vec<_>>();
+        assert!(warnings.is_empty(), "{mid_turn}: {warnings:?}");
+        let rounds = if mid_turn { vec![1] } else { vec![] };
+        assert_eq!(started_rounds(&activity), rounds);
+        assert!(
+            matches!(
+                activity.last().unwrap().kind,
+                ActivityKind::TurnFinished { ok: false, .. }
+            ),
+            "{activity:?}"
+        );
+    }
+}
+
 /// A request whose last requirement is past what a summary line keeps.
 fn long_request() -> String {
     format!(

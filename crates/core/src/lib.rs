@@ -1775,9 +1775,7 @@ impl AgentService {
         for message in plan.take_replay_warnings() {
             emit(&mut on_progress, ActivityKind::Warning { message });
         }
-        if self.should_auto_compact()? {
-            self.compact_for_turn(clock, &mut on_progress).await;
-        }
+        let mut compact = self.should_auto_compact()?;
         let edit_origin = crate::tools::edit_history::EditOrigin {
             session_id: self.session_id.clone(),
             turn_id,
@@ -1787,6 +1785,9 @@ impl AgentService {
         // What the model said before its history was last summarized.
         let mut earlier_text = Vec::new();
         let result = loop {
+            if compact && let Err(err) = self.compact_for_turn(clock, &mut on_progress).await {
+                break Err(err);
+            }
             let prepared_context = prepare_context_messages(
                 &self.messages,
                 &self.summary_state,
@@ -1887,7 +1888,7 @@ impl AgentService {
                     })
                     .filter(|text| !text.is_empty()),
             );
-            self.compact_for_turn(clock, &mut on_progress).await;
+            compact = true;
         };
         // The live plan and the replay of what was saved must agree. A failed
         // turn may have applied a call whose result was not saved, so only a
@@ -1990,13 +1991,14 @@ impl AgentService {
     }
 
     /// Compacts the history before or in the middle of a turn and reports
-    /// it. A failure must never block the conversation: preparing the
-    /// context still bounds the prompt.
+    /// it. Only a cancel is an error, which ends the turn. A failure must
+    /// never block the conversation: preparing the context still bounds
+    /// the prompt.
     async fn compact_for_turn(
         &mut self,
         clock: ActivityClock,
         on_progress: &mut (impl FnMut(AgentProgress) + Send),
-    ) {
+    ) -> Result<(), AgentError> {
         let activity = |kind| AgentProgress::Activity(clock.event(0, kind));
         on_progress(AgentProgress::CompactionStarted);
         on_progress(activity(ActivityKind::CompactionStarted));
@@ -2011,11 +2013,13 @@ impl AgentService {
                 });
                 on_progress(activity(report.finished));
             }
+            Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
             Err(AgentError::NothingToCompact) => {}
             Err(err) => on_progress(activity(ActivityKind::Warning {
                 message: format!("Auto-compaction failed: {err}"),
             })),
         }
+        Ok(())
     }
 
     fn should_auto_compact(&self) -> Result<bool, AgentError> {
