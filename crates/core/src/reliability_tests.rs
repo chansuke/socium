@@ -1443,6 +1443,22 @@ async fn results_that_overflow_the_window_mid_turn_are_cut_and_saved_as_sent() {
     assert!(saved.contains("omitted to fit the context window"));
 }
 
+fn started_rounds(activity: &[ActivityEvent]) -> Vec<usize> {
+    activity
+        .iter()
+        .filter(|event| matches!(event.kind, ActivityKind::RoundStarted { .. }))
+        .map(|event| event.round)
+        .collect()
+}
+
+fn finished_rounds(activity: &[ActivityEvent]) -> Vec<usize> {
+    activity
+        .iter()
+        .filter(|event| matches!(event.kind, ActivityKind::RoundFinished { .. }))
+        .map(|event| event.round)
+        .collect()
+}
+
 #[tokio::test]
 async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
     let root = tempfile::tempdir().unwrap();
@@ -1473,24 +1489,26 @@ async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
                 text: "x".repeat(90_000),
             }]));
     }
-    let mut rounds = Vec::new();
+    let mut requested = Vec::new();
+    let mut activity = Vec::new();
     let reply = agent
-        .submit_with_progress("read all".into(), |event| {
-            if let AgentProgress::Activity(ActivityEvent {
-                round,
-                kind: ActivityKind::RoundFinished { .. },
-                ..
-            }) = event
-            {
-                rounds.push(round);
-            }
+        .submit_with_progress("read all".into(), |event| match event {
+            AgentProgress::ModelRequestStarted { round, .. } => requested.push(round),
+            AgentProgress::Activity(event) => activity.push(event),
+            _ => {}
         })
         .await
         .unwrap();
     assert_eq!(reply.text, "continuing");
     assert!(agent.summary_state.summary.is_some());
     assert_eq!(requests.lock().unwrap().len(), 3);
-    assert!(rounds.is_sorted_by(|a, b| a < b), "{rounds:?}");
+    // Each round starts and ends once, live and replayed, so none of its
+    // Activity rows stays open.
+    assert_eq!(requested, [1, 2]);
+    for activity in [activity, agent.recent_activity()] {
+        assert_eq!(started_rounds(&activity), [1, 2]);
+        assert_eq!(finished_rounds(&activity), [1, 2]);
+    }
     // The question, the reads, their results and the answer, after the four
     // earlier messages: the raw history keeps every one, once.
     assert_eq!(agent.messages.len(), 4 + 4);

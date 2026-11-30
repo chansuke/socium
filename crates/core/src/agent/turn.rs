@@ -117,22 +117,13 @@ where
         let emit = |on_progress: &mut F, kind: ActivityKind| {
             on_progress(AgentProgress::Activity(clock.event(round_number, kind)));
         };
-        on_progress(AgentProgress::ModelRequestStarted {
-            round: round_number,
-            provider: ctx.provider.label(),
-        });
-        emit(
-            on_progress,
-            ActivityKind::RoundStarted {
-                model: ctx.model.to_string(),
-            },
-        );
         validate_protocol(messages)?;
         let budget =
             crate::agent::context::resolve_context_budget(ctx.context_window, ctx.max_tokens)
                 .with_scale(estimate_scale.unwrap_or(ctx.estimate_scale));
         let limit = budget.input_budget_tokens();
         let mut estimate = budget.estimate(ctx.model, messages, ctx.tools);
+        let mut output_cut = false;
         if estimate > limit
             && let Some(Message {
                 content: crate::conversation::MessageContent::Blocks(results),
@@ -148,13 +139,8 @@ where
                 estimate - limit,
                 budget.estimate_scale,
             );
-            if crate::agent::context::shrink_tool_results(results, excess) > 0 {
-                emit(
-                    on_progress,
-                    ActivityKind::Warning {
-                        message: "Tool output was cut to fit the context window".into(),
-                    },
-                );
+            output_cut = crate::agent::context::shrink_tool_results(results, excess) > 0;
+            if output_cut {
                 estimate = budget.estimate(ctx.model, messages, ctx.tools);
             }
         }
@@ -165,6 +151,26 @@ where
                 ),
                 rounds_done: round,
             });
+        }
+        // Only a request that will be sent starts its round: one that does
+        // not fit is sent in this same round once the history is summarized.
+        on_progress(AgentProgress::ModelRequestStarted {
+            round: round_number,
+            provider: ctx.provider.label(),
+        });
+        emit(
+            on_progress,
+            ActivityKind::RoundStarted {
+                model: ctx.model.to_string(),
+            },
+        );
+        if output_cut {
+            emit(
+                on_progress,
+                ActivityKind::Warning {
+                    message: "Tool output was cut to fit the context window".into(),
+                },
+            );
         }
         let estimated_input = crate::agent::context::estimate_request_tokens(
             ctx.model,
