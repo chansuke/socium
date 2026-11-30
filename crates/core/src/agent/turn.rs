@@ -110,9 +110,9 @@ where
     let mut last_usage = None;
     let mut notices = Vec::new();
     let mut estimate_scale = None;
-    let max_rounds = if supports_tools { MAX_TOOL_ROUNDS } else { 1 };
+    let mut interruptions = 0;
     let clock = ctx.clock;
-    for round in ctx.rounds_done..max_rounds {
+    for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
         let emit = |on_progress: &mut F, kind: ActivityKind| {
             on_progress(AgentProgress::Activity(clock.event(round_number, kind)));
@@ -184,7 +184,7 @@ where
         )
         .in_session(ctx.request_session);
         let mut attempt = 0;
-        let result = loop {
+        let (result, received) = loop {
             let mut round_activity = RoundActivity::start();
             let mut received = false;
             let mut on_delta = |event: ProviderEvent| {
@@ -216,8 +216,8 @@ where
                 _ = ctx.control.cancelled() => Err(AgentError::Cancelled),
                 result = ctx.provider.send_message(ctx.client, &message_request, &mut on_delta) => result.map_err(AgentError::from),
             };
-            // Retry only while nothing was shown, so the user never sees a
-            // reply restart; the request has no side effects of its own.
+            // Nothing was shown, so the retry stays in this round; the
+            // request has no side effects of its own.
             if let Err(AgentError::Provider(err)) = &result
                 && err.is_retryable()
                 && !received
@@ -241,7 +241,7 @@ where
                 );
                 ctx.control.pause(delay).await;
                 if ctx.control.is_cancelled() {
-                    break Err(AgentError::Cancelled);
+                    break (Err(AgentError::Cancelled), received);
                 }
                 continue;
             }
@@ -250,9 +250,39 @@ where
             for kind in round_activity.finish(None, result.as_ref().ok().and_then(|r| r.usage)) {
                 emit(on_progress, kind);
             }
-            break result;
+            break (result, received);
         };
+        // A reply that broke off is in neither the history nor the saved
+        // intent, and none of its calls ran, so the same request is safe to
+        // send again. It is a round of its own: what was shown of the broken
+        // one stays, and its call counts as one without usage.
+        if let Err(AgentError::Provider(err)) = &result
+            && err.is_retryable()
+            && received
+            && interruptions < MAX_RETRIES
+        {
+            interruptions += 1;
+            let delay = std::time::Duration::from_secs(1 << interruptions);
+            let message = format!(
+                "The reply broke off ({err}); asking again in {}s (attempt {} of {})",
+                delay.as_secs(),
+                interruptions + 1,
+                MAX_RETRIES + 1
+            );
+            emit(
+                on_progress,
+                ActivityKind::Warning {
+                    message: message.clone(),
+                },
+            );
+            on_progress(AgentProgress::ReplyInterrupted { message });
+            if !ctx.control.pause(delay).await {
+                return Err(AgentError::Cancelled);
+            }
+            continue;
+        }
         let response = result?;
+        interruptions = 0;
         if let Some(usage) = response.usage {
             last_usage = Some(usage);
             estimate_scale =

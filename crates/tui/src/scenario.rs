@@ -6,6 +6,7 @@ use crate::app::{App, SubmitAction};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use serde::Deserialize;
+use socium_core::AgentProgress;
 use std::path::{Path, PathBuf};
 use unicode_width::UnicodeWidthStr;
 
@@ -16,7 +17,7 @@ struct Scenario {
     description: String,
     /// Columns and rows of the terminal; 80 by 24 when left out.
     size: Option<[u16; 2]>,
-    /// The state the app starts in: `empty` or `activity`.
+    /// The state the app starts in: `empty`, `activity` or `interrupted`.
     #[serde(default = "empty")]
     fixture: String,
     step: Vec<Step>,
@@ -73,7 +74,26 @@ fn fixture(name: &str) -> App {
             }
             app
         }
-        other => panic!("unknown fixture {other:?}; use \"empty\" or \"activity\""),
+        "interrupted" => {
+            let mut app = App::for_test();
+            app.push_message(crate::transcript::Speaker::User, "explain the view");
+            for text in ["The view is dra", "The view is drawn from the app state."] {
+                app.apply_progress(AgentProgress::ModelRequestStarted {
+                    round: 1,
+                    provider: "Test".into(),
+                });
+                app.apply_progress(AgentProgress::AssistantText { text: text.into() });
+                if text.ends_with("dra") {
+                    app.apply_progress(AgentProgress::ReplyInterrupted {
+                        message: "The reply broke off (no data); asking again in 2s".into(),
+                    });
+                }
+            }
+            app
+        }
+        other => {
+            panic!("unknown fixture {other:?}; use \"empty\", \"activity\" or \"interrupted\"")
+        }
     }
 }
 

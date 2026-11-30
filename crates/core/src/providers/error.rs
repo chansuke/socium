@@ -57,7 +57,8 @@ impl ProviderError {
     /// Whether another attempt can succeed: rate limits, overload, server
     /// errors, and connections that failed, stalled, or closed, whether
     /// before the response, as a server does to a kept-alive connection it
-    /// already gave up, or in its body. The caller retries only before any output was shown.
+    /// already gave up, or in its body. The caller asks again in a new
+    /// round when some output was already shown.
     pub(crate) fn is_retryable(&self) -> bool {
         match self {
             Self::Status { status, .. } => {

@@ -1,0 +1,10 @@
+description = "A reply that breaks off stays, and the new one starts after a notice"
+fixture = "interrupted"
+
+[[step]]
+expect = [
+  "The view is dra",
+  "The reply broke off (no data); asking again in 2s",
+  "The view is drawn from the app state.",
+]
+absent = ["The view is draThe"]

@@ -209,6 +209,7 @@ pub(crate) fn run_subagent<'a>(
             // child's calls are in the Activity pane.
             AgentProgress::AssistantText { .. }
             | AgentProgress::ThinkingText { .. }
+            | AgentProgress::ReplyInterrupted { .. }
             | AgentProgress::RawProviderEvent { .. }
             | AgentProgress::ModelRequestStarted { .. }
             | AgentProgress::ToolCallRecorded(_) => {}

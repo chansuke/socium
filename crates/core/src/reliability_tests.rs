@@ -1205,6 +1205,82 @@ async fn overload_and_rate_limits_are_retried_before_any_output() {
     assert!(warnings[0].contains("attempt 2 of 4"));
 }
 
+fn stalled() -> Result<ProviderResponse, ProviderError> {
+    Err(ProviderError::Stalled(Duration::ZERO))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_breaks_off_is_asked_for_again_in_a_new_round() {
+    for supports_tools in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = ScriptedProvider::new(vec![
+            stalled(),
+            stalled(),
+            Ok(text_provider_response("whole answer", None)),
+        ]);
+        provider.supports_tools = supports_tools;
+        provider.text_before_errors = Some("half an ans");
+        let requests = provider.recorded_requests.clone();
+        let mut agent = AgentService::with_provider(
+            root.path().into(),
+            Box::new(provider),
+            "test".into(),
+            1000,
+            crate::test_support::http_client(),
+        );
+        let mut shown = Vec::new();
+        let mut finished_rounds = Vec::new();
+        let reply = agent
+            .submit_with_progress("hi".into(), |event| match event {
+                AgentProgress::AssistantText { text } => shown.push(text),
+                AgentProgress::ReplyInterrupted { .. } => shown.push("interrupted".into()),
+                AgentProgress::Activity(ActivityEvent {
+                    round,
+                    kind: ActivityKind::RoundFinished { .. },
+                    ..
+                }) => finished_rounds.push(round),
+                _ => {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "whole answer");
+        // What was shown stays, and is told apart from the new reply.
+        assert_eq!(
+            shown,
+            [
+                "half an ans",
+                "interrupted",
+                "half an ans",
+                "interrupted",
+                "whole answer"
+            ]
+        );
+        assert_eq!(finished_rounds, [1, 2, 3]);
+        // Nothing of the broken replies is sent back or saved.
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0]["messages"], requests[2]["messages"]);
+        assert_eq!(agent.messages.len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_keeps_breaking_off_fails_after_four_attempts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut provider =
+        ScriptedProvider::new(vec![stalled(), stalled(), stalled(), stalled(), stalled()]);
+    provider.text_before_errors = Some("half");
+    let requests = provider.recorded_requests.clone();
+    let mut agent = AgentService::with_provider(
+        root.path().into(),
+        Box::new(provider),
+        "test".into(),
+        1000,
+        crate::test_support::http_client(),
+    );
+    assert!(agent.submit("hi".into()).await.is_err());
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
 #[tokio::test]
 async fn invalid_requests_fail_at_once_and_retries_stop_after_four_attempts() {
     let root = tempfile::tempdir().unwrap();
