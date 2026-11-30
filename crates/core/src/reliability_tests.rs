@@ -1202,7 +1202,7 @@ async fn overload_and_rate_limits_are_retried_before_any_output() {
     assert_eq!(reply.text, "third time");
     assert_eq!(requests.lock().unwrap().len(), 3);
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[0].contains("attempt 2 of 4"));
+    assert!(warnings[0].contains("attempt 2 of 6"));
 }
 
 fn stalled() -> Result<ProviderResponse, ProviderError> {
@@ -1320,11 +1320,11 @@ async fn a_reply_that_breaks_off_in_the_last_round_is_the_turns_error() {
 }
 
 #[tokio::test]
-async fn invalid_requests_fail_at_once_and_retries_stop_after_four_attempts() {
+async fn invalid_requests_fail_at_once_and_retries_stop_after_six_attempts() {
     let root = tempfile::tempdir().unwrap();
     for (responses, attempts) in [
         (vec![status(400)], 1),
-        (vec![status(503), status(503), status(503), status(503)], 4),
+        ((0..6).map(|_| status(503)).collect(), 6),
     ] {
         let provider = ScriptedProvider::new(responses);
         let requests = provider.recorded_requests.clone();

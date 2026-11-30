@@ -77,7 +77,10 @@ pub(crate) struct TurnOutcome {
 }
 
 /// Further attempts after a retryable failure before any output arrived.
-const MAX_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 5;
+/// Times in a row a reply that broke off is asked for again. Fewer, since
+/// each broken reply may be charged for the output it already sent.
+const MAX_REASKS: u32 = 3;
 /// Replaces the user message that holds this round's tool results, which the
 /// round pushed before its first tool ran.
 fn set_round_results(messages: &mut [Message], results: &[ContentBlock]) {
@@ -270,7 +273,7 @@ where
         if let Err(AgentError::Provider(err)) = &result
             && err.is_retryable()
             && received
-            && interruptions < MAX_RETRIES
+            && interruptions < MAX_REASKS
             && round_number < MAX_TOOL_ROUNDS
         {
             interruptions += 1;
@@ -279,7 +282,7 @@ where
                 "The reply broke off ({err}); asking again in {}s (attempt {} of {})",
                 delay.as_secs(),
                 interruptions + 1,
-                MAX_RETRIES + 1
+                MAX_REASKS + 1
             );
             emit(
                 on_progress,
