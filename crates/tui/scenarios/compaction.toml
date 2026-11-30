@@ -1,0 +1,10 @@
+description = "A compaction replaces the thinking line, and the answer follows it"
+fixture = "compacted"
+
+[[step]]
+expect = [
+  "Compacting conversation context",
+  "Compacted context: 12 messages summarized (model summary)",
+  "The view is drawn from the app state.",
+]
+absent = ["Socium is thinking"]
