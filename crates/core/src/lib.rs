@@ -1867,15 +1867,22 @@ impl AgentService {
                 &mut checkpoint,
             )
             .await;
-            match &result {
-                // The window filled in the middle of the turn, so it goes on
-                // from a summary. A loop that got no answer since the last one
-                // would fill the window again.
-                Err(AgentError::ContextFull {
-                    rounds_done: done, ..
-                }) if self.messages.len() > raw_len => rounds_done = *done,
-                _ => break result,
+            let Err(AgentError::ContextFull {
+                rounds_done: done,
+                estimate_scale,
+                ..
+            }) = &result
+            else {
+                break result;
+            };
+            self.estimate_scale = *estimate_scale;
+            // The window filled in the middle of the turn, so it goes on from
+            // a summary. A loop that got no answer since the last one would
+            // fill the window again.
+            if self.messages.len() == raw_len {
+                break result;
             }
+            rounds_done = *done;
             earlier_text.extend(
                 self.messages[raw_len..]
                     .iter()
@@ -1935,11 +1942,13 @@ impl AgentService {
             if let Err(AgentError::ContextFull {
                 message,
                 rounds_done,
+                estimate_scale,
             }) = result
             {
                 return Err(AgentError::ContextFull {
                     message: format!("{message}. {compacted}"),
                     rounds_done,
+                    estimate_scale,
                 });
             }
         }

@@ -290,10 +290,13 @@ async fn run_in_window(
     record: &mut SubagentRecord,
     on_progress: &mut (impl FnMut(AgentProgress) + Send),
 ) -> Result<(), AgentError> {
-    let budget =
-        resolve_context_budget(ctx.context_window, ctx.max_tokens).with_scale(ctx.estimate_scale);
-    let mut rounds_done = 0;
+    let mut segment = TurnContext {
+        rounds_done: 0,
+        ..*ctx
+    };
     loop {
+        let budget = resolve_context_budget(ctx.context_window, ctx.max_tokens)
+            .with_scale(segment.estimate_scale);
         let history = history_input_tokens(
             &record.messages,
             &record.summary_state,
@@ -314,10 +317,6 @@ async fn run_in_window(
         record.summary_state = prepared.summary_state;
         let mut context = prepared.messages;
         let (raw_len, initial_len) = (record.messages.len(), context.len());
-        let segment = TurnContext {
-            rounds_done,
-            ..*ctx
-        };
         // Saved before each side effect, like the main conversation.
         let mut checkpoint = |context: &[Message], event: Value| -> std::io::Result<()> {
             record.messages.truncate(raw_len);
@@ -335,8 +334,13 @@ async fn run_in_window(
         match run_agent_turn(&segment, &mut context, None, on_progress, &mut checkpoint).await {
             // A loop that got no answer would fill the window again.
             Err(AgentError::ContextFull {
-                rounds_done: done, ..
-            }) if record.messages.len() > raw_len => rounds_done = done,
+                rounds_done,
+                estimate_scale,
+                ..
+            }) if record.messages.len() > raw_len => {
+                segment.rounds_done = rounds_done;
+                segment.estimate_scale = estimate_scale;
+            }
             result => return result.map(drop),
         }
     }
@@ -1881,6 +1885,57 @@ mod tests {
         // `/agents` still shows the whole conversation.
         let (_, transcript) = service.subagent_transcript("agent-1").unwrap();
         assert_eq!(transcript[0].text, "Read big.txt and describe it");
+    }
+
+    #[tokio::test]
+    async fn a_subagent_keeps_the_measured_estimate_scale_when_its_window_fills() {
+        let workspace = make_temp_dir("subagent_scale");
+        std::fs::write(
+            workspace.path().join("part.txt"),
+            format!("{}\n", "w".repeat(99)).repeat(120),
+        )
+        .unwrap();
+        let read = |id| (id, "read_file", json!({"path": "part.txt"}));
+        // Far more tokens than estimated, so the scale is at its maximum.
+        let mut reads = calls(&[
+            read("read-1"),
+            read("read-2"),
+            read("read-3"),
+            read("read-4"),
+        ])
+        .unwrap();
+        reads.usage = Some(TokenUsage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        });
+        let (catalog, child_requests, summary_requests) = small_window_models(
+            vec![Ok(reads), text("It is all w.")],
+            vec![text("1. User request: describe part.txt")],
+        );
+        let prompt = format!("Describe part.txt. {}", "Background. ".repeat(2_500));
+        let (mut service, main_requests) = scripted(
+            workspace.path(),
+            vec![
+                calls(&[(
+                    "agent-1",
+                    "agent",
+                    json!({"description": "Read it", "prompt": prompt, "agent_type": "explorer", "model": "small"}),
+                )]),
+                text("Done."),
+            ],
+        );
+        service.install_subagents(catalog);
+
+        service.submit("Describe part.txt".into()).await.unwrap();
+
+        let result = &last_results(&main_requests.lock().unwrap()[1])[0];
+        assert_eq!(result.get("is_error"), None, "{result}");
+        assert_eq!(summary_requests.lock().unwrap().len(), 1);
+        // Unscaled, the whole history fits the 35k-token budget.
+        let requests = child_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let scaled = estimated_tokens(&requests[1]) * 3;
+        assert!(scaled <= 35_000, "{scaled}");
     }
 
     #[tokio::test]

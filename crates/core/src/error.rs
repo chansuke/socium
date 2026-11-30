@@ -24,5 +24,8 @@ pub enum AgentError {
         /// Rounds the turn has used, so a loop that goes on after its
         /// history is summarized numbers its rounds from there.
         rounds_done: usize,
+        /// Measured input tokens per estimated token, as the turn last
+        /// measured it, so what goes on fits by the same measure.
+        estimate_scale: f32,
     },
 }

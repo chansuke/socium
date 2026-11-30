@@ -1572,6 +1572,48 @@ async fn cancelling_a_compaction_ends_the_turn_and_leaves_the_summary_alone() {
     }
 }
 
+#[tokio::test]
+async fn the_measured_estimate_scale_outlives_a_window_that_fills() {
+    let root = tempfile::tempdir().unwrap();
+    // Far more tokens than estimated, so the scale is at its maximum.
+    let mut reads = large_reads(root.path(), 10, 10_000);
+    reads.usage = Some(crate::providers::TokenUsage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    });
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(reads),
+            Ok(text_provider_response(
+                "1. User request: earlier work",
+                None,
+            )),
+            Ok(text_provider_response("continuing", None)),
+            Ok(text_provider_response("next", None)),
+        ],
+        10_000,
+    );
+    agent.active_model.context_window = Some(60_000);
+    agent.messages = vec![
+        Message::user_text("question".into()),
+        Message::assistant_blocks(vec![ContentBlock::Text {
+            text: "x".repeat(40_000),
+        }]),
+    ];
+
+    agent.submit("read all".into()).await.unwrap();
+    agent.submit("and now?".into()).await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    // The rest of the turn and the next one fit the 50k-token budget by
+    // that scale. Unscaled, the reads would have fit it whole.
+    let scaled = [&requests[2], &requests[3]]
+        .map(|request| request.to_string().chars().count() as f32 / 4.2 * 3.0);
+    assert!(scaled.iter().all(|&size| size <= 50_000.0), "{scaled:?}");
+}
+
 /// A request whose last requirement is past what a summary line keeps.
 fn long_request() -> String {
     format!(
