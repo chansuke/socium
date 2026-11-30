@@ -911,7 +911,11 @@ pub(crate) fn repair_incomplete_tools(messages: &mut Vec<Message>) -> bool {
             _ => Vec::new(),
         };
         if !ids.is_empty() {
-            let has_results = messages.get(i+1).is_some_and(|m| matches!(&m.content,MessageContent::Blocks(b) if matches!(m.role,Role::User) && b.iter().all(|b| matches!(b,ContentBlock::ToolResult{..}))));
+            // Only a round's results message holds blocks, words the user
+            // added mid-turn among them; a prompt is plain text.
+            let has_results = messages.get(i + 1).is_some_and(|m| {
+                matches!(m.role, Role::User) && matches!(m.content, MessageContent::Blocks(_))
+            });
             if !has_results {
                 messages.insert(i + 1, Message::user_blocks(Vec::new()));
                 repaired = true;
