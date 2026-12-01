@@ -82,20 +82,22 @@ python3 bench/endurance.py socium:base=base/bin/socium \
 ```
 
 Each step appends its number to `steps.log` and prints a marker. The model
-picks the next step from the last marker in the history it is sent. If an
-agent runs a command and loses its result, the model asks for that step
-again, and the step that ran twice fails the run. A run also fails when a
-request holds neither the prompt nor the summary. The top of the file lists
-all the rules.
+picks the next step from the highest marker in the history it is sent. If an
+agent loses its newest result, the model asks for that step again, and the
+step that ran twice fails the run. A run also fails when older results are
+gone and no summary stands for them, or when a request holds neither the
+prompt nor the summary. The top of the file lists all the rules.
+`python3 -m unittest bench/test_endurance.py` checks them with agents that
+each make one mistake.
 
 `rounds-250` is past Socium's limit of 200 rounds in a turn, which is there
 to stop a model that never stops calling tools, so Socium fails it.
 
 Codex and dsh run with their own sandboxes off, so run them in a container
 without network access. The wall times also cover each agent's retry delays,
-and agents run in different places cannot be compared by time. The check says
-nothing about how well an agent codes; see
-[Comparing harnesses](../evals/README.md#comparing-harnesses) for that.
+and agents run in different places cannot be compared by time. The cases were
+chosen knowing Socium's limits. Equal totals do not show equal reliability,
+and the check says nothing about how well an agent codes.
 
 ## Other agents
 
