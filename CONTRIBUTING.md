@@ -31,8 +31,8 @@ The workspace has two crates and an evaluation suite:
 
 - `crates/core`: domain logic, providers, tool runtime, and input handling.
 - `crates/tui`: Ratatui application entrypoint (binary crate).
-- `evals/`: fixed tasks with hidden checks for comparing changes against a real
-  model within a budget.
+- `evals/`: fixed tasks with checks kept out of their repositories, for
+  comparing changes against a real model within a budget.
 
 Tests use temporary repositories and scripted providers. Do not add paid API
 calls or real credentials to ordinary tests. Run from the repository root.
