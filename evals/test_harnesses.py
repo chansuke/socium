@@ -261,6 +261,7 @@ class Containers(unittest.TestCase):
                     container.argv(name, mounts, {"PATH": self.tools.path}, f"{WORK}/repo", command),
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     start_new_session=True)
+                self.addCleanup(container.remove, name)
                 self.addCleanup(container.stop, name)
                 alive = self.repo / "alive"
                 for _ in range(100):
@@ -464,6 +465,21 @@ class Runs(MeterCase):
             result, _ = self.run_script(self.CALL + self.SOLVE + "import time; time.sleep(60)\n", Provider(RESPONSES))
         self.assertEqual((result["void"], result["stopped"]), (None, "timeout"))
         self.assertTrue(result["passed"], result["check_output"])
+
+    def test_code_that_ends_its_check_with_any_status_fails_only_its_own_run(self):
+        # Docker uses these statuses for a container that did not start.
+        for status in (125, 126, 127):
+            with self.subTest(status=status):
+                self.ledger = self.tmp / f"ledger{status}"
+                script = self.CALL + f"open('listkit/chunk.py', 'w').write('import os; os._exit({status})')\n"
+                result, _ = self.run_script(script, Provider(RESPONSES))
+                self.assertEqual((result["void"], result["check_passed"]), (None, False))
+
+    def test_a_check_that_does_not_start_is_an_error_and_not_a_failed_run(self):
+        broken = type("Broken", (Docker,), {"argv": lambda self, *args: ["docker", "run", "--no-such-option"]})
+        runner.prepare_repo("fix-chunk", self.tmp / "repo")
+        with self.assertRaises(ContainmentError):
+            run_check(broken(IMAGE, self.tools), self.tools, "fix-chunk", ["true"], self.tmp / "repo", "")
 
     def test_nothing_runs_while_a_side_can_read_the_answers(self):
         tree = next(Path("/nix/store").glob("*-source/evals/tasks/fix-chunk/check.py"), None)

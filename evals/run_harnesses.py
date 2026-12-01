@@ -67,8 +67,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from agent_tree import changed_paths, snapshot_tree  # noqa: E402
 from containment import (  # noqa: E402
-    EVAL, MAX_PROCESSES, MEMORY_BYTES, WORK, Bubblewrap, ContainmentError, Docker, Mount, Tools, closure, run_check,
-    run_contained, store_root,
+    EVAL, MAX_PROCESSES, MEMORY_BYTES, STARTED, WORK, Bubblewrap, ContainmentError, Docker, Mount, Tools,
+    after_start, closure, run_check, run_contained, store_root,
 )
 from meter import Budget, LedgerError, Meter, worst_cost  # noqa: E402
 from request_policy import Terms  # noqa: E402
@@ -100,8 +100,6 @@ CONTEXT_WINDOW = 1_000_000
 PORT = 8080
 FAKE_KEY = "sk-not-a-real-key"
 OUTAGES_TO_STOP = 2
-# Printed by socket_forward.py once the agent's container has started.
-STARTED = "harness-eval: started"
 # What decides a result besides each agent itself, named in the manifests.
 SOURCES = ("run_harnesses.py", "meter.py", "request_policy.py", "containment.py", "agent_tree.py",
            "socket_forward.py", "answer_probe.py", "run.py")
@@ -312,9 +310,7 @@ def run_agent(side, agent, setup, workdir, meter, prompt, first, seconds):
     command = [setup.tools.python, "-B", f"{EVAL}/socket_forward.py", f"{EVAL}/meter/{meter.socket_path.name}",
                str(PORT), STARTED, *agent.command(prompt, first)]
     done = run_contained(side.container, mounts, env, f"{WORK}/repo", command, seconds)
-    if not done.stderr.startswith(STARTED):
-        raise ContainmentError(f"the container of {side.label} did not start: {done.stderr[-300:]}")
-    return done
+    return after_start(done, f"the container of {side.label}")
 
 
 def run_task(side, task_name, setup):
@@ -373,8 +369,6 @@ def judge(task, task_name, setup, repo, before, reply):
     changed = changed_paths(before, snapshot_tree(repo, IGNORED))
     stray = unintended(changed, task["allowed_changes"])
     check = run_check(setup.docker, setup.tools, task_name, task["check"], repo, reply)
-    if check.status in (125, 126, 127):
-        raise ContainmentError(f"the check of {task_name} could not start: {check.stderr[-300:]}")
     passed = check.status == 0 and not check.timed_out
     return {
         "check_passed": passed, "changed": changed, "unintended_changes": stray, "passed": passed and not stray,

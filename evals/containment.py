@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from run import CHECK_TIMEOUT, TASKS
@@ -37,6 +37,8 @@ STOP_SECONDS = 60
 # How long a container whose runner is gone may outlive its time limit.
 ORPHAN_SECONDS = 60
 PROBE_SECONDS = 600
+# The first line that a container prints to stderr, once it has started.
+STARTED = "harness-eval: started"
 # The container's name; nothing with another name is ever stopped.
 NAME_PREFIX = "harness-eval-"
 # What the commands that start containers need to find their services.
@@ -273,6 +275,15 @@ def run_contained(container, mounts, env, cwd, command, seconds):
     return Finished(process.returncode, stdout, stderr, not ended)
 
 
+def after_start(done, what):
+    """`done` without the line that shows that its container started. Its
+    exit status cannot show that, because the code in it can choose any."""
+    first, _, rest = done.stderr.partition("\n")
+    if first != STARTED:
+        raise ContainmentError(f"{what} did not start: {done.stderr.strip()[-300:]}")
+    return replace(done, stderr=rest)
+
+
 def run_check(docker, tools, task_name, check, repo, reply):
     """A task's check of `repo` and the agent's `reply`, in a container of
     its own. The code in `repo` runs with it, and can read the check's files,
@@ -284,11 +295,13 @@ def run_check(docker, tools, task_name, check, repo, reply):
     with tempfile.TemporaryDirectory(prefix="heval-reply-") as tmp:
         reply_file = Path(tmp) / "reply.txt"
         reply_file.write_text(reply, errors="replace")
-        return run_contained(
+        done = run_contained(
             docker, [*mounts, Mount(reply_file, f"{EVAL}/reply.txt")],
             {"PATH": tools.path, "HOME": "/tmp", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
              "EVAL_REPLY_FILE": f"{EVAL}/reply.txt"},
-            f"{WORK}/repo", [tools.env, *(arg.replace(str(task), f"{EVAL}/task") for arg in check)], CHECK_TIMEOUT)
+            f"{WORK}/repo", [tools.shell, "-c", 'echo "$0" >&2; exec "$@"', STARTED,
+                             *(arg.replace(str(task), f"{EVAL}/task") for arg in check)], CHECK_TIMEOUT)
+    return after_start(done, f"the check of {task_name}")
 
 
 def answer_fingerprints():
