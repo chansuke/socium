@@ -81,10 +81,6 @@ class Mount:
     writable: bool = False
 
 
-def store_mounts(paths):
-    return [Mount(path, path) for path in closure(paths)]
-
-
 @dataclass(frozen=True)
 class Tools:
     """The programs that every agent and check has on its PATH."""
@@ -183,6 +179,9 @@ class Docker(Container):
     def stop(self, name):
         subprocess.run(["docker", "kill", name], env=host_env(), stdin=subprocess.DEVNULL, capture_output=True)
 
+    def remove(self, name):
+        """Docker removes it, because of --rm."""
+
 
 class Bubblewrap(Container):
     kind = "bubblewrap"
@@ -202,6 +201,11 @@ class Bubblewrap(Container):
 
     def stop(self, name):
         subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", f"{name}.scope"], env=host_env(),
+                       stdin=subprocess.DEVNULL, capture_output=True)
+
+    def remove(self, name):
+        # systemd may not notice that a scope is empty, and keeps it then.
+        subprocess.run(["systemctl", "--user", "stop", f"{name}.scope"], env=host_env(),
                        stdin=subprocess.DEVNULL, capture_output=True)
 
 
@@ -252,6 +256,7 @@ def run_contained(container, mounts, env, cwd, command, seconds):
                 process.wait(1.0)
             except subprocess.TimeoutExpired:
                 pass
+        container.remove(name)
         with container.lock:
             container.running.discard(name)
         if process.poll() is None:
