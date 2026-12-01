@@ -37,6 +37,14 @@ def describe_file(name, directory):
         return hashlib.sha256(file.read(MAX_FILE_BYTES)).hexdigest()
 
 
+def describe(entry, directory):
+    if entry.is_symlink():
+        return "link to " + os.readlink(entry.name, dir_fd=directory)
+    if entry.is_file(follow_symlinks=False):
+        return describe_file(entry.name, directory)
+    return "not a plain file"
+
+
 def snapshot_tree(root, patterns):
     """A description of every path below `root` that is not a directory,
     without `root`'s .git and the paths that match `patterns`."""
@@ -45,33 +53,26 @@ def snapshot_tree(root, patterns):
     def walk(directory, prefix, depth):
         with os.scandir(directory) as entries:
             for entry in sorted(entries, key=lambda e: e.name):
-                is_directory = entry.is_dir(follow_symlinks=False)
                 path = prefix + entry.name
-                if path == ".git" or ignored(entry.name, is_directory, patterns):
-                    continue
-                if is_directory:
-                    if depth == MAX_DEPTH:
-                        found[path] = "too deep"
+                try:
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    if path == ".git" or ignored(entry.name, is_directory, patterns):
                         continue
-                    try:
+                    if not is_directory:
+                        found[path] = describe(entry, directory)
+                    elif depth == MAX_DEPTH:
+                        found[path] = "too deep"
+                    else:
                         child = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC,
                                         dir_fd=directory)
-                    except PermissionError:
-                        found[path] = "unreadable"
-                        continue
-                    try:
-                        walk(child, path + "/", depth + 1)
-                    finally:
-                        os.close(child)
-                elif entry.is_symlink():
-                    found[path] = "link to " + os.readlink(entry.name, dir_fd=directory)
-                elif entry.is_file(follow_symlinks=False):
-                    try:
-                        found[path] = describe_file(entry.name, directory)
-                    except PermissionError:
-                        found[path] = "unreadable"
-                else:
-                    found[path] = "not a plain file"
+                        try:
+                            walk(child, path + "/", depth + 1)
+                        finally:
+                            os.close(child)
+                except OSError:
+                    # An agent can make any entry impossible to read. Only
+                    # that entry is affected.
+                    found[path] = "unreadable"
 
     top = os.open(root, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
     try:

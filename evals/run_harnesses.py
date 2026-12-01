@@ -100,6 +100,8 @@ CONTEXT_WINDOW = 1_000_000
 PORT = 8080
 FAKE_KEY = "sk-not-a-real-key"
 OUTAGES_TO_STOP = 2
+# Passed to dsh, so it must not look like an option.
+SESSION = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,99}")
 # What decides a result besides each agent itself, named in the manifests.
 SOURCES = ("run_harnesses.py", "meter.py", "request_policy.py", "containment.py", "agent_tree.py",
            "socket_forward.py", "answer_probe.py", "run.py")
@@ -138,6 +140,12 @@ def json_lines(text):
             continue
         if isinstance(record, dict):
             yield record
+
+
+def text_of(record):
+    """An agent can print anything, so only text counts as its reply."""
+    text = record.get("text")
+    return text if isinstance(text, str) else ""
 
 
 class Agent:
@@ -181,7 +189,7 @@ class Socium(Agent):
         return [self.program, *([] if first else ["-c"]), "-p", prompt, "--output-format", "json"]
 
     def reply(self, stdout):
-        return next((r.get("text") or "" for r in json_lines(stdout) if r.get("type") == "finished"), "")
+        return next((text_of(r) for r in json_lines(stdout) if r.get("type") == "finished"), "")
 
 
 class Codex(Agent):
@@ -213,7 +221,7 @@ class Codex(Agent):
             item = record.get("item")
             if record.get("type") == "item.completed" and isinstance(item, dict) \
                     and item.get("type") == "agent_message":
-                text = item.get("text") or ""
+                text = text_of(item)
         return text
 
 
@@ -244,10 +252,11 @@ class Dsh(Agent):
     def reply(self, stdout):
         text = ""
         for event in json_lines(stdout):
-            if event.get("type") == "session":
-                self.session = event.get("sessionId")
+            session = event.get("sessionId")
+            if event.get("type") == "session" and isinstance(session, str) and SESSION.fullmatch(session):
+                self.session = session
             elif event.get("type") == "final":
-                text = event.get("text") or ""
+                text = text_of(event)
         return text
 
 
@@ -298,6 +307,13 @@ def write_files(folder, files):
         path.write_text(content)
 
 
+def unlock(workdir):
+    """Lets this program and the next container enter the agent's folders,
+    which the agent can lock but, being mounted, cannot replace."""
+    for name in ("repo", "home"):
+        os.chmod(workdir / name, 0o755)
+
+
 def run_agent(side, agent, setup, workdir, meter, prompt, first, seconds):
     """One turn of the agent's conversation, up to the end of everything it
     started."""
@@ -310,6 +326,7 @@ def run_agent(side, agent, setup, workdir, meter, prompt, first, seconds):
     command = [setup.tools.python, "-B", f"{EVAL}/socket_forward.py", f"{EVAL}/meter/{meter.socket_path.name}",
                str(PORT), STARTED, *agent.command(prompt, first)]
     done = run_contained(side.container, mounts, env, f"{WORK}/repo", command, seconds)
+    unlock(workdir)
     return after_start(done, f"the container of {side.label}")
 
 
