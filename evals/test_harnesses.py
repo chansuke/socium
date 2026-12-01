@@ -62,6 +62,7 @@ class AgentTree(unittest.TestCase):
             huge.truncate(MAX_FILE_BYTES + 1)
         self.assertEqual(changed_paths(before, snapshot_tree(self.repo, runner.IGNORED)), ["huge", "pipe"])
 
+    @unittest.skipIf(os.getuid() == 0, "root can read every folder")
     def test_an_unreadable_or_very_deep_folder_is_a_change_and_not_an_error(self):
         self.repo.mkdir()
         before = snapshot_tree(self.repo, runner.IGNORED)
