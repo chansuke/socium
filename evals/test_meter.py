@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from meter import Budget, LedgerError, Meter, worst_cost  # noqa: E402
+from meter import Budget, LedgerError, Meter  # noqa: E402
 from request_policy import Terms  # noqa: E402
 
 TERMS = Terms(model="flash", price={"input": 1.0, "cache_read": 0.1, "output": 10.0}, output_cap=1000,
@@ -178,8 +178,10 @@ class Costs(MeterCase):
                 provider = Provider(RESPONSES)
                 self.send(self.meter(provider), body=body)
                 reserved = json.loads(self.ledger.read_text().splitlines()[0])["usd"]
-                self.assertEqual(reserved, worst_cost(len(provider.bodies[0]), TERMS))
-                self.assertGreater(reserved, 2000 * 10.0 / 1_000_000)
+                # Every byte sent and 10,000 hidden tokens at $1, and the
+                # model's 2,000 tokens, not the cap of 1,000, at $10, for
+                # each million.
+                self.assertAlmostEqual(reserved, (len(provider.bodies[0]) + 10_000 + 2_000 * 10) / 1_000_000)
 
     def test_a_rejected_request_is_free_and_any_other_failure_costs_its_reservation(self):
         for status, free in ((400, True), (422, True), (429, True), (402, True),
