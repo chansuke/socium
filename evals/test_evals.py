@@ -276,6 +276,20 @@ class Compare(unittest.TestCase):
         out = self.lines([True, True], [True])
         self.assertIn("60% of input read from cache, $0.2000 in all", out)
 
+    def test_blocks_that_were_left_out_are_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a", "b"):
+                side(f"{tmp}/{name}", name, [True])
+                with open(f"{tmp}/{name}", "a") as f:
+                    for reason in ("outage", "outage", "budget"):
+                        f.write(json.dumps({"type": "excluded", "task": "a", "repetition": 1, "reason": reason,
+                                            "run": None}) + "\n")
+            text = io.StringIO()
+            with redirect_stdout(text):
+                compare.compare(f"{tmp}/a", f"{tmp}/b")
+        self.assertIn("a left out 3 runs for every side: budget (1), outage (2)", text.getvalue())
+        self.assertIn("1/1 passed", text.getvalue())
+
     def test_a_changed_task_is_refused(self):
         out = self.lines([True], [True], task_digest="changed")
         self.assertIn("a: refused", out)
