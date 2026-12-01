@@ -162,7 +162,9 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
   history is compacted and the turn goes on. A full window stops the turn when
   it fills again before the model answers, or when what has to be kept does
   not fit the window even after the compaction. Cancelling during a compaction
-  ends the turn and leaves the summary as it was.
+  ends the turn and leaves the summary as it was. A request for a summary is
+  retried up to five times after a temporary failure; after that, or after any
+  other failure, a shorter line-by-line summary is used.
 - When the provider is overloaded, rate limits, or the connection fails, breaks
   off, or goes quiet for 180 seconds, Socium sends the request again. Before
   any of the answer arrives, it does so up to five times. Once part of the

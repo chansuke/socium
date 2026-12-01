@@ -12,6 +12,7 @@ use crate::dispatch::{ToolCall, run_tool_call_on_blocking_thread};
 use crate::error::AgentError;
 use crate::plan::PlanLedger;
 use crate::progress::AgentProgress;
+use crate::providers::error::ProviderError;
 use crate::providers::{Provider, ProviderEvent, TokenUsage};
 use crate::tool_error::ToolError;
 use serde_json::Value;
@@ -77,7 +78,7 @@ pub(crate) struct TurnOutcome {
 }
 
 /// Further attempts after a retryable failure before any output arrived.
-const MAX_RETRIES: u32 = 5;
+pub(super) const MAX_RETRIES: u32 = 5;
 /// Times in a row a reply that broke off is asked for again. Fewer, since
 /// each broken reply may be charged for the output it already sent.
 const MAX_REASKS: u32 = 3;
@@ -91,6 +92,13 @@ fn set_round_results(messages: &mut [Message], results: &[ContentBlock]) {
 }
 
 const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long to wait before the `attempt`-th retry, from 1.
+pub(super) fn retry_delay(err: &ProviderError, attempt: u32) -> std::time::Duration {
+    err.retry_after()
+        .unwrap_or(std::time::Duration::from_secs(1 << attempt))
+        .min(MAX_RETRY_DELAY)
+}
 
 /// `plan` is the main agent's plan, lent for this turn; a subagent's turn
 /// gets `None` and is never offered `update_plan`. `TurnContext` stays
@@ -237,10 +245,7 @@ where
                 && attempt < MAX_RETRIES
             {
                 attempt += 1;
-                let delay = err
-                    .retry_after()
-                    .unwrap_or(std::time::Duration::from_secs(1 << attempt))
-                    .min(MAX_RETRY_DELAY);
+                let delay = retry_delay(err, attempt);
                 emit(
                     on_progress,
                     ActivityKind::Warning {

@@ -1,5 +1,6 @@
 use crate::agent::context::{extend_summary_text, summarize_messages};
 use crate::agent::turn::extract_text;
+use crate::agent::turn::{MAX_RETRIES, retry_delay};
 use crate::constants::{
     COMPACTION_MAX_OUTPUT_TOKENS, COMPACTION_RETAIN_RECENT_MESSAGES,
     COMPACTION_RETAIN_RECENT_TOKENS, COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS,
@@ -130,10 +131,26 @@ pub(crate) async fn compact_history(
         session,
     };
     let (provider, summary_model) = summarizer;
-    let (summary_result, answered) = tokio::select! {
-        biased;
-        _ = control.cancelled() => return Err(AgentError::Cancelled),
-        result = summarize_with_llm(provider, summary_model, client, &request) => result,
+    let mut attempt = 0;
+    let (summary_result, answered) = loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = control.cancelled() => return Err(AgentError::Cancelled),
+            result = summarize_with_llm(provider, summary_model, client, &request) => result,
+        };
+        // Retried as a turn's request is: the shorter summary used instead
+        // loses most of what it covers.
+        if let (Err(err), None) = &outcome
+            && err.is_retryable()
+            && attempt < MAX_RETRIES
+        {
+            attempt += 1;
+            if !control.pause(retry_delay(err, attempt)).await {
+                return Err(AgentError::Cancelled);
+            }
+            continue;
+        }
+        break outcome;
     };
     let answered = answered.map(|usage| (summary_model.to_string(), usage));
     let (text, fallback_reason) = match summary_result {
