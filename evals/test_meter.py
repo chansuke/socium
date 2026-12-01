@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -243,6 +244,55 @@ class Stops(MeterCase):
         other = self.meter(provider, budget=budget)
         self.assertEqual(self.send(other), 400)
         self.assertEqual(len(provider.bodies), 1)
+
+    def test_a_finished_run_already_knows_that_its_last_call_stopped_everything(self):
+        hold = threading.Event()
+        provider = Provider(usage_events(input_tokens=10, output_tokens=900_000), hold=hold)
+        meter = self.meter(provider, limit=100.0)
+        stop = meter.stop
+
+        def slow_stop(*args, **kwargs):
+            threading.Event().wait(0.3)
+            stop(*args, **kwargs)
+
+        meter.stop = slow_stop
+        calling = threading.Thread(target=self.send, args=(meter,))
+        calling.start()
+        while not provider.bodies:
+            threading.Event().wait(0.01)
+        threading.Timer(0.1, hold.set).start()
+        # Returns as soon as the call has ended, which must include this.
+        meter.finish()
+        self.assertEqual(meter.void, "overcharge")
+        calling.join(5)
+
+    def test_a_ledger_that_cannot_be_written_stops_everything(self):
+        provider = Provider(RESPONSES)
+        for written in (0, 1):
+            with self.subTest(written=written):
+                self.ledger = self.tmp / f"ledger{written}"
+                budget = self.budget()
+                meter = self.meter(provider, budget=budget)
+                real, full = budget.ledger, unittest.mock.Mock()
+                full.write.side_effect = OSError("the disk is full")
+                write = budget._write
+
+                def fail_later(*args, left=[written]):
+                    if left[0] == 0:
+                        budget.ledger = full
+                    left[0] -= 1
+                    return write(*args)
+
+                budget._write = fail_later
+                calls = len(provider.bodies)
+                self.send(meter)
+                finishing = threading.Thread(target=meter.finish, daemon=True)
+                finishing.start()
+                finishing.join(5)
+                self.assertFalse(finishing.is_alive(), "finish waits for a call that has ended")
+                self.assertEqual(len(provider.bodies) - calls, written)
+                self.assertEqual((budget.halted, meter.void), ("ledger", "ledger"))
+                budget.ledger = real
 
     def test_an_overcharged_ledger_is_never_used_again(self):
         budget = self.budget()
