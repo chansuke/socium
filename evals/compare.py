@@ -21,7 +21,7 @@ CONTROLLED = ("model", "budget_usd", "max_cost_usd", "config_sha256", "models_sh
 
 
 def load(path):
-    manifest, results, halted = None, [], []
+    manifest, results, halted, excluded = None, [], [], []
     with open(path) as f:
         for line in f:
             record = json.loads(line)
@@ -32,9 +32,11 @@ def load(path):
                 results.append(record)
             elif kind == "halted":
                 halted.append(record["reason"])
+            elif kind == "excluded":
+                excluded.append(record["reason"])
     if manifest is None:
         raise SystemExit(f"{path}: no manifest; rerun it with this run.py")
-    return manifest, results, halted
+    return manifest, results, halted, excluded
 
 
 def wilson(passed, runs):
@@ -94,7 +96,7 @@ def describe(s):
 
 
 def compare(path_a, path_b, out=print):
-    (ma, ra, ha), (mb, rb, hb) = load(path_a), load(path_b)
+    (ma, ra, ha, xa), (mb, rb, hb, xb) = load(path_a), load(path_b)
     names = (side_name(ma, "A"), side_name(mb, "B"))
     if names[0] == names[1]:
         names = (f"A ({names[0]})", f"B ({names[1]})")
@@ -113,6 +115,11 @@ def compare(path_a, path_b, out=print):
     for name, halted in ((names[0], ha), (names[1], hb)):
         for reason in halted:
             out(f"  {name} stopped early: {reason}")
+    # run_harnesses.py leaves a run out for every side or for none.
+    for name, excluded in ((names[0], xa), (names[1], xb)):
+        if excluded:
+            counts = ", ".join(f"{reason} ({excluded.count(reason)})" for reason in sorted(set(excluded)))
+            out(f"  {name} left out {len(excluded)} runs for every side: {counts}")
 
     tasks_a = {r["task"] for r in ra}
     tasks_b = {r["task"] for r in rb}
