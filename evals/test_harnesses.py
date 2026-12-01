@@ -223,6 +223,21 @@ class Containers(unittest.TestCase):
                 time.sleep(1)
                 self.assertFalse(alive.exists())
 
+    def test_nothing_is_left_behind_however_a_container_ends(self):
+        def left():
+            scopes = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend",
+                                     f"{NAME_PREFIX}*"], capture_output=True, text=True).stdout.splitlines()
+            containers = subprocess.run(["docker", "ps", "--all", "--filter", f"name={NAME_PREFIX}",
+                                         "--format", "{{.Names}}"], capture_output=True, text=True).stdout.split()
+            return {line.split()[0] for line in scopes} | set(containers)
+
+        before = left()
+        for container in self.containers:
+            for program, seconds in (("pass", 60), ("raise SystemExit(3)", 60), ("import time; time.sleep(60)", 1)):
+                with self.subTest(container.kind, program=program):
+                    self.python(container, program, seconds)
+                    self.assertEqual(left() - before, set())
+
     def test_an_alarm_ends_a_program_as_it_does_outside(self):
         # Linux ignores it in the first process of a container.
         for container in self.containers:
