@@ -125,9 +125,15 @@ class Budget:
             self.halted = self.halted or reason
 
     def _write(self, charge_id, kind, usd):
-        self.ledger.write(json.dumps({"id": charge_id, "kind": kind, "usd": usd}) + "\n")
-        self.ledger.flush()
-        os.fsync(self.ledger.fileno())
+        """Whether the ledger now holds this. If not, nothing more is sent."""
+        try:
+            self.ledger.write(json.dumps({"id": charge_id, "kind": kind, "usd": usd}) + "\n")
+            self.ledger.flush()
+            os.fsync(self.ledger.fileno())
+        except (OSError, ValueError):
+            self.halted = self.halted or "ledger"
+            return False
+        return True
 
     def reserve(self, usd):
         """An id to settle, or None when no call like this may be sent."""
@@ -139,8 +145,7 @@ class Budget:
                 return None
             charge_id, self.next_id = self.next_id, self.next_id + 1
             self.reserved[charge_id] = usd
-            self._write(charge_id, "reserved", usd)
-            return charge_id
+            return charge_id if self._write(charge_id, "reserved", usd) else None
 
     def settle(self, charge_id, usd):
         with self.lock:
@@ -273,11 +278,12 @@ class Meter:
         with self.changed:
             self.budget.settle(charge, call["usd"])
             self.calls.append(call)
+            if self.budget.halted:
+                # By this call, or by another run's. Before the call counts
+                # as ended, so that finish() returns only after this.
+                self.stop(self.budget.halted, void=True)
             self.in_flight -= 1
             self.changed.notify_all()
-        if self.budget.halted:
-            # The call that halted everything, or a run it caught up with.
-            self.stop(self.budget.halted, void=True)
 
     def finish(self):
         """Takes no more calls, waits for those in flight, and returns what
