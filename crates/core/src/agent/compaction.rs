@@ -1,5 +1,6 @@
 use crate::agent::context::{extend_summary_text, summarize_messages};
 use crate::agent::turn::extract_text;
+use crate::agent::turn::{MAX_RETRIES, retry_delay};
 use crate::constants::{
     COMPACTION_MAX_OUTPUT_TOKENS, COMPACTION_RETAIN_RECENT_MESSAGES,
     COMPACTION_RETAIN_RECENT_TOKENS, COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS,
@@ -130,10 +131,26 @@ pub(crate) async fn compact_history(
         session,
     };
     let (provider, summary_model) = summarizer;
-    let (summary_result, answered) = tokio::select! {
-        biased;
-        _ = control.cancelled() => return Err(AgentError::Cancelled),
-        result = summarize_with_llm(provider, summary_model, client, &request) => result,
+    let mut attempt = 0;
+    let (summary_result, answered) = loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = control.cancelled() => return Err(AgentError::Cancelled),
+            result = summarize_with_llm(provider, summary_model, client, &request) => result,
+        };
+        // Retried as a turn's request is: the shorter summary used instead
+        // loses most of what it covers.
+        if let (Err(err), None) = &outcome
+            && err.is_retryable()
+            && attempt < MAX_RETRIES
+        {
+            attempt += 1;
+            if !control.pause(retry_delay(err, attempt)).await {
+                return Err(AgentError::Cancelled);
+            }
+            continue;
+        }
+        break outcome;
     };
     let answered = answered.map(|usage| (summary_model.to_string(), usage));
     let (text, fallback_reason) = match summary_result {
@@ -159,19 +176,11 @@ pub(crate) async fn compact_history(
             )
         }
     };
-    let first_request = previous
-        .and_then(|summary| summary.first_request.clone())
-        .or_else(|| ConversationSummary::first_request_of(&messages[..boundary]));
     Ok(Compaction {
         summary_state: ConversationSummaryState {
-            summary: Some(ConversationSummary {
-                covered_messages: boundary,
-                text,
-                // Everything after the cut so far was produced against the
-                // replaced history.
-                thinking_valid_from: Some(messages.len()),
-                first_request,
-            }),
+            summary: Some(ConversationSummary::covering(
+                messages, boundary, text, previous,
+            )),
         },
         covered_messages: boundary,
         fallback_reason,
@@ -269,7 +278,7 @@ fn render_transcript_for_compaction(messages: &[Message]) -> String {
         };
         let detail = match &message.content {
             MessageContent::Text(text) => truncate_for_transcript(text, text_limit),
-            MessageContent::Blocks(blocks) => render_blocks_for_transcript(blocks),
+            MessageContent::Blocks(blocks) => render_blocks_for_transcript(blocks, text_limit),
         };
         if !detail.is_empty() {
             lines.push(format!("{label}: {detail}"));
@@ -282,11 +291,14 @@ fn render_transcript_for_compaction(messages: &[Message]) -> String {
     )
 }
 
-fn render_blocks_for_transcript(blocks: &[ContentBlock]) -> String {
+/// `text_limit` bounds the text blocks. A user message's are words added
+/// mid-turn beside the tool results, which carry requirements as a prompt
+/// does.
+fn render_blocks_for_transcript(blocks: &[ContentBlock], text_limit: usize) -> String {
     let mut parts = Vec::new();
 
     let text = extract_text(blocks);
-    let truncated = truncate_for_transcript(&text, COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS);
+    let truncated = truncate_for_transcript(&text, text_limit);
     if !truncated.is_empty() {
         parts.push(truncated);
     }
@@ -465,6 +477,31 @@ mod tests {
         assert!(lines[1].contains("characters omitted"), "{}", lines[1]);
         assert!(lines[2].chars().count() < 8_100);
         assert!(lines[2].contains("characters omitted"));
+    }
+
+    #[test]
+    fn words_added_mid_turn_get_the_room_of_a_prompt() {
+        let words = format!(
+            "{}and keep the public API unchanged.",
+            "word ".repeat(1_000)
+        );
+        let messages = vec![Message::user_blocks(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "output ".repeat(1_000),
+                is_error: None,
+            },
+            ContentBlock::Text {
+                text: format!("{}{words}", crate::constants::USER_STEERING_PREFIX),
+            },
+        ])];
+
+        let rendered = render_transcript_for_compaction(&messages);
+
+        assert!(rendered.contains(&words), "{rendered}");
+        // The result beside them is still cut.
+        let length = rendered.chars().count();
+        assert!(length < words.chars().count() + 800, "{length}");
     }
 
     #[test]

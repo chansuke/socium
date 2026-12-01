@@ -68,6 +68,37 @@ GitHub's runners are shared machines, so small time differences show as `~`.
 The request fields have no other noise, so a change of more than a few
 bytes is real.
 
+## Long turns and failures
+
+`endurance.py` checks whether Socium, Codex, and dsh
+([deepseek-harness](https://github.com/shiguredo/deepseek-harness)) carry one
+scripted turn to its end: up to 250 tool rounds, HTTP errors, streams that
+break, tool calls the model got wrong, and a history longer than the context
+window.
+
+```sh
+python3 bench/endurance.py socium:base=base/bin/socium \
+  socium:head=head/bin/socium --repeat 3 --out endurance.json
+```
+
+Each step appends its number to `steps.log` and prints a marker. The model
+picks the next step from the highest marker in the history it is sent. If an
+agent loses its newest result, the model asks for that step again, and the
+step that ran twice fails the run. A run also fails when older results are
+gone and no summary stands for them, or when a request holds neither the
+prompt nor the summary. The top of the file lists all the rules.
+`python3 -m unittest bench/test_endurance.py` checks them with agents that
+each make one mistake.
+
+`rounds-250` is past Socium's limit of 200 rounds in a turn, which is there
+to stop a model that never stops calling tools, so Socium fails it.
+
+Codex and dsh run with their own sandboxes off, so run them in a container
+without network access. The wall times also cover each agent's retry delays,
+and agents run in different places cannot be compared by time. The cases were
+chosen knowing Socium's limits. Equal totals do not show equal reliability,
+and the check says nothing about how well an agent codes.
+
 ## Other agents
 
 `agents.py` asks Socium and other coding agents from

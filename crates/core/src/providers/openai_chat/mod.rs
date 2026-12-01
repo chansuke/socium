@@ -8,7 +8,7 @@ use crate::conversation::{AgentMessageRequest, ContentBlock, Message, MessageCon
 use crate::models::{ModelConfig, ModelFeatures, ProviderConfig};
 use crate::providers::anthropic::request_options::RequestOptions;
 use crate::providers::error::{ProviderError, api_error};
-use crate::providers::sse::SseParser;
+use crate::providers::sse::read_events;
 use crate::providers::{
     Provider, ProviderCapabilities, ProviderEvent, ProviderKind, ProviderResponse, bearer,
 };
@@ -98,7 +98,7 @@ impl Provider for OpenAiChatProvider {
         request: &AgentMessageRequest<'_>,
         on_delta: &mut (dyn FnMut(ProviderEvent) + Send),
     ) -> Result<ProviderResponse, ProviderError> {
-        let mut response = self
+        let response = self
             .build_request(client, request)?
             .send()
             .await
@@ -107,23 +107,14 @@ impl Provider for OpenAiChatProvider {
             return Err(api_error(&self.name, response).await);
         }
 
-        let mut parser = SseParser::default();
         let mut builder = ChatStreamBuilder::default();
         let mut forward = |event: ProviderEvent| on_delta(event);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(crate::providers::error::transport)?
-        {
-            for data in parser.push(&chunk)? {
-                forward(ProviderEvent::Raw { json: data.clone() });
-                builder.apply_chunk(&data, &mut forward)?;
-            }
-        }
-        if let Some(data) = parser.finish()? {
-            forward(ProviderEvent::Raw { json: data.clone() });
-            builder.apply_chunk(&data, &mut forward)?;
-        }
+        read_events(response, |data| {
+            forward(ProviderEvent::Raw { json: data.into() });
+            builder.apply_chunk(data, &mut forward)?;
+            Ok(builder.ended())
+        })
+        .await?;
         builder.finish(&mut forward)
     }
 }

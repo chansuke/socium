@@ -152,15 +152,30 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
   with a summary. Thinking in the turns kept verbatim was produced against the
   replaced history, so it is no longer sent back; thinking produced after the
   summary is. The full history stays in `.socium/` either way, and summary
-  updates keep room for the newest messages. The first request is kept word
-  for word beside the summary.
+  updates keep room for the newest messages. The first request, and the latest
+  one the summary covers, are kept word for word beside it, up to 8,000
+  characters each, so a turn whose own request is summarized still has it.
+  What you add while a turn runs is summarized like a request, but not kept
+  word for word.
 - One tool result holds at most 100,000 characters; when the results of a round
   would overflow the window, they are cut to fit, and if that is not enough the
-  turn stops, the history is compacted, and you can ask Socium to continue.
-- When the provider is overloaded, rate limits, or the connection fails or goes
-  quiet for 180 seconds before any output, the request is retried up to three
-  times; a long answer is never cut off while data keeps arriving. An answer
-  that stops at the output limit is kept with a notice.
+  history is compacted and the turn goes on. A full window stops the turn when
+  it fills again before the model answers, or when what has to be kept does
+  not fit the window even after the compaction. Cancelling during a compaction
+  ends the turn and leaves the summary as it was. A request for a summary is
+  retried up to five times after a temporary failure; after that, or after any
+  other failure, a shorter line-by-line summary is used.
+- When the provider is overloaded, rate limits, or the connection fails, breaks
+  off, or goes quiet for 180 seconds, Socium sends the request again. Before
+  any of the answer arrives, it does so up to five times. Once part of the
+  answer has arrived, what was shown stays, and Socium asks for the answer
+  again after a notice, up to three times in a row. The two limits are counted
+  separately: each time Socium asks again, it can also retry up to five times
+  before the new answer starts. Asking again uses one of the turn's 200
+  rounds, so an answer that breaks off in the last round ends the turn. An
+  answer that was complete before the connection broke off is kept. A long
+  answer is never cut off while data keeps arriving. An answer that stops at
+  the output limit is kept with a notice.
 
 See the [reliability and recovery guide](daily-reliability.md) for storage
 limits, editing guarantees, migration, and recovery procedures.

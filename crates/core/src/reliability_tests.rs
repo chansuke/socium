@@ -1202,15 +1202,129 @@ async fn overload_and_rate_limits_are_retried_before_any_output() {
     assert_eq!(reply.text, "third time");
     assert_eq!(requests.lock().unwrap().len(), 3);
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[0].contains("attempt 2 of 4"));
+    assert!(warnings[0].contains("attempt 2 of 6"));
+}
+
+fn stalled() -> Result<ProviderResponse, ProviderError> {
+    Err(ProviderError::Stalled(Duration::ZERO))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_breaks_off_is_asked_for_again_in_a_new_round() {
+    for supports_tools in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = ScriptedProvider::new(vec![
+            stalled(),
+            stalled(),
+            Ok(text_provider_response("whole answer", None)),
+        ]);
+        provider.supports_tools = supports_tools;
+        provider.text_before_errors = Some("half an ans");
+        let requests = provider.recorded_requests.clone();
+        let mut agent = AgentService::with_provider(
+            root.path().into(),
+            Box::new(provider),
+            "test".into(),
+            1000,
+            crate::test_support::http_client(),
+        );
+        let mut shown = Vec::new();
+        let mut finished_rounds = Vec::new();
+        let reply = agent
+            .submit_with_progress("hi".into(), |event| match event {
+                AgentProgress::AssistantText { text } => shown.push(text),
+                AgentProgress::ReplyInterrupted { .. } => shown.push("interrupted".into()),
+                AgentProgress::Activity(ActivityEvent {
+                    round,
+                    kind: ActivityKind::RoundFinished { .. },
+                    ..
+                }) => finished_rounds.push(round),
+                _ => {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "whole answer");
+        // What was shown stays, and is told apart from the new reply.
+        assert_eq!(
+            shown,
+            [
+                "half an ans",
+                "interrupted",
+                "half an ans",
+                "interrupted",
+                "whole answer"
+            ]
+        );
+        assert_eq!(finished_rounds, [1, 2, 3]);
+        // Nothing of the broken replies is sent back or saved.
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0]["messages"], requests[2]["messages"]);
+        assert_eq!(agent.messages.len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_keeps_breaking_off_fails_after_four_attempts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut provider =
+        ScriptedProvider::new(vec![stalled(), stalled(), stalled(), stalled(), stalled()]);
+    provider.text_before_errors = Some("half");
+    let requests = provider.recorded_requests.clone();
+    let mut agent = AgentService::with_provider(
+        root.path().into(),
+        Box::new(provider),
+        "test".into(),
+        1000,
+        crate::test_support::http_client(),
+    );
+    assert!(agent.submit("hi".into()).await.is_err());
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_breaks_off_in_the_last_round_is_the_turns_error() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("f"), "hello").unwrap();
+    let mut responses = (1..MAX_TOOL_ROUNDS)
+        .map(|_| Ok(response(&[("read_file", json!({"path": "f"}))])))
+        .collect::<Vec<_>>();
+    responses.push(stalled());
+    let mut provider = ScriptedProvider::new(responses);
+    provider.text_before_errors = Some("half");
+    let requests = provider.recorded_requests.clone();
+    let mut agent = AgentService::with_provider(
+        root.path().into(),
+        Box::new(provider),
+        "test".into(),
+        1000,
+        crate::test_support::http_client(),
+    );
+    let mut promised = Vec::new();
+    let result = agent
+        .submit_with_progress("read".into(), |event| match event {
+            AgentProgress::ReplyInterrupted { message } => promised.push(message),
+            AgentProgress::Activity(ActivityEvent {
+                kind: ActivityKind::Warning { message },
+                ..
+            }) => promised.push(message),
+            _ => {}
+        })
+        .await;
+    assert!(
+        matches!(result, Err(AgentError::Provider(ProviderError::Stalled(_)))),
+        "{:?}",
+        result.err()
+    );
+    assert!(promised.is_empty(), "{promised:?}");
+    assert_eq!(requests.lock().unwrap().len(), MAX_TOOL_ROUNDS);
 }
 
 #[tokio::test]
-async fn invalid_requests_fail_at_once_and_retries_stop_after_four_attempts() {
+async fn invalid_requests_fail_at_once_and_retries_stop_after_six_attempts() {
     let root = tempfile::tempdir().unwrap();
     for (responses, attempts) in [
         (vec![status(400)], 1),
-        (vec![status(503), status(503), status(503), status(503)], 4),
+        ((0..6).map(|_| status(503)).collect(), 6),
     ] {
         let provider = ScriptedProvider::new(responses);
         let requests = provider.recorded_requests.clone();
@@ -1367,23 +1481,30 @@ async fn results_that_overflow_the_window_mid_turn_are_cut_and_saved_as_sent() {
     assert!(saved.contains("omitted to fit the context window"));
 }
 
-#[tokio::test]
-async fn a_window_that_fills_mid_turn_is_compacted_at_once() {
-    let root = tempfile::tempdir().unwrap();
-    // Twenty results cannot shrink below 2,000 characters each.
-    let reads = large_reads(root.path(), 20, 20_000);
-    let (mut agent, requests) = scripted_agent(
-        root.path(),
-        vec![
-            Ok(reads),
-            Ok(text_provider_response(
-                "1. User request: earlier work",
-                None,
-            )),
-            Ok(text_provider_response("continuing", None)),
-        ],
-        10_000,
-    );
+fn started_rounds(activity: &[ActivityEvent]) -> Vec<usize> {
+    activity
+        .iter()
+        .filter(|event| matches!(event.kind, ActivityKind::RoundStarted { .. }))
+        .map(|event| event.round)
+        .collect()
+}
+
+fn finished_rounds(activity: &[ActivityEvent]) -> Vec<usize> {
+    activity
+        .iter()
+        .filter(|event| matches!(event.kind, ActivityKind::RoundFinished { .. }))
+        .map(|event| event.round)
+        .collect()
+}
+
+/// An agent whose earlier turns nearly fill its window, so a round of
+/// twenty large reads, which cannot shrink below 2,000 characters each,
+/// fills it.
+fn nearly_full_agent(
+    root: &std::path::Path,
+    responses: Vec<Result<ProviderResponse, ProviderError>>,
+) -> (AgentService, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let (mut agent, requests) = scripted_agent(root, responses, 10_000);
     agent.active_model.context_window = Some(60_000);
     // Earlier turns hold most of the 50k-token budget, about 210k
     // characters at the estimate's 4.2 per token for this model name.
@@ -1397,18 +1518,244 @@ async fn a_window_that_fills_mid_turn_is_compacted_at_once() {
                 text: "x".repeat(90_000),
             }]));
     }
-    let err = agent
-        .submit("read all".into())
+    (agent, requests)
+}
+
+#[tokio::test]
+async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
+    let root = tempfile::tempdir().unwrap();
+    let reads = large_reads(root.path(), 20, 20_000);
+    let (mut agent, requests) = nearly_full_agent(
+        root.path(),
+        vec![
+            Ok(reads),
+            Ok(text_provider_response(
+                "1. User request: earlier work",
+                None,
+            )),
+            Ok(text_provider_response("continuing", None)),
+        ],
+    );
+    let mut requested = Vec::new();
+    let mut activity = Vec::new();
+    let reply = agent
+        .submit_with_progress("read all".into(), |event| match event {
+            AgentProgress::ModelRequestStarted { round, .. } => requested.push(round),
+            AgentProgress::Activity(event) => activity.push(event),
+            _ => {}
+        })
         .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("filled during the tool loop"), "{err}");
-    assert!(err.contains(" tokens). The history was compacted"), "{err}");
-    assert!(agent.summary_state.summary.is_some());
-    assert_eq!(requests.lock().unwrap().len(), 2);
-    let reply = agent.submit("continue".into()).await.unwrap();
+        .unwrap();
     assert_eq!(reply.text, "continuing");
+    assert!(agent.summary_state.summary.is_some());
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    // Each round starts and ends once, live and replayed, so none of its
+    // Activity rows stays open.
+    assert_eq!(requested, [1, 2]);
+    for activity in [activity, agent.recent_activity()] {
+        assert_eq!(started_rounds(&activity), [1, 2]);
+        assert_eq!(finished_rounds(&activity), [1, 2]);
+    }
+    // The question, the reads, their results and the answer, after the four
+    // earlier messages: the raw history keeps every one, once.
+    assert_eq!(agent.messages.len(), 4 + 4);
+}
+
+#[tokio::test]
+async fn cancelling_a_compaction_ends_the_turn_and_leaves_the_summary_alone() {
+    for mid_turn in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let reads = large_reads(root.path(), 20, 20_000);
+        let (mut agent, _) = nearly_full_agent(root.path(), vec![Ok(reads)]);
+        agent.compaction_provider = Some(Box::new(WaitingProvider));
+        if !mid_turn {
+            // The history no longer fits, and the last request says so.
+            agent.active_model.context_window = Some(40_000);
+            agent.last_measured_usage = Some(crate::providers::TokenUsage {
+                input_tokens: 30_000,
+                ..Default::default()
+            });
+        }
+        let control = agent.task_control();
+        let mut activity = Vec::new();
+
+        let result = agent
+            .submit_with_progress("read all".into(), |event| match event {
+                AgentProgress::CompactionStarted => control.cancel(),
+                AgentProgress::Activity(event) => activity.push(event),
+                _ => {}
+            })
+            .await;
+
+        assert!(matches!(result, Err(AgentError::Cancelled)), "{mid_turn}");
+        assert_eq!(agent.summary_state.summary, None, "{mid_turn}");
+        let saved: ConversationState =
+            crate::state::load_json_file(&agent.conversation_path()).unwrap();
+        assert_eq!(saved.summary_state.unwrap().summary, None, "{mid_turn}");
+        assert_eq!(saved.messages, agent.messages);
+        let warnings = activity
+            .iter()
+            .filter(|event| matches!(event.kind, ActivityKind::Warning { .. }))
+            .collect::<Vec<_>>();
+        assert!(warnings.is_empty(), "{mid_turn}: {warnings:?}");
+        let rounds = if mid_turn { vec![1] } else { vec![] };
+        assert_eq!(started_rounds(&activity), rounds);
+        assert!(
+            matches!(
+                activity.last().unwrap().kind,
+                ActivityKind::TurnFinished { ok: false, .. }
+            ),
+            "{activity:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_measured_estimate_scale_outlives_a_window_that_fills() {
+    let root = tempfile::tempdir().unwrap();
+    // Far more tokens than estimated, so the scale is at its maximum.
+    let mut reads = large_reads(root.path(), 10, 10_000);
+    reads.usage = Some(crate::providers::TokenUsage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    });
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(reads),
+            Ok(text_provider_response(
+                "1. User request: earlier work",
+                None,
+            )),
+            Ok(text_provider_response("continuing", None)),
+            Ok(text_provider_response("next", None)),
+        ],
+        10_000,
+    );
+    agent.active_model.context_window = Some(60_000);
+    agent.messages = vec![
+        Message::user_text("question".into()),
+        Message::assistant_blocks(vec![ContentBlock::Text {
+            text: "x".repeat(40_000),
+        }]),
+    ];
+
+    agent.submit("read all".into()).await.unwrap();
+    agent.submit("and now?".into()).await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    // The rest of the turn and the next one fit the 50k-token budget by
+    // that scale. Unscaled, the reads would have fit it whole.
+    let scaled = [&requests[2], &requests[3]]
+        .map(|request| request.to_string().chars().count() as f32 / 4.2 * 3.0);
+    assert!(scaled.iter().all(|&size| size <= 50_000.0), "{scaled:?}");
+}
+
+/// A request whose last requirement is past what a summary line keeps.
+fn long_request() -> String {
+    format!(
+        "{}Finally, keep the public API unchanged.",
+        "Rename the parser module. ".repeat(80)
+    )
+}
+
+#[tokio::test]
+async fn the_current_request_survives_every_compaction_of_its_turn_and_a_restart() {
+    for summary_works in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let prompt = long_request();
+        let summary = || {
+            if summary_works {
+                Ok(text_provider_response("1. User request: rename", None))
+            } else {
+                Err(ProviderError::Api("compaction model down".into()))
+            }
+        };
+        let (mut agent, requests) = nearly_full_agent(
+            root.path(),
+            vec![
+                Ok(large_reads(root.path(), 20, 20_000)),
+                summary(),
+                Ok(large_reads(root.path(), 20, 20_000)),
+                summary(),
+                Ok(text_provider_response("done", None)),
+            ],
+        );
+
+        agent.submit(prompt.clone()).await.unwrap();
+
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 5);
+        for after_compaction in [&sent[2], &sent[4]] {
+            let first = after_compaction["messages"][0].to_string();
+            assert!(first.contains(&prompt), "{summary_works}: {first}");
+            // The conversation's first request stays beside it.
+            assert!(first.contains("question 0"), "{summary_works}: {first}");
+        }
+        drop(agent);
+
+        let (mut restarted, requests) = scripted_agent(
+            root.path(),
+            vec![Ok(text_provider_response("continued", None))],
+            10_000,
+        );
+        restarted.active_model.context_window = Some(60_000);
+        restarted.restore_state().unwrap();
+        restarted.submit("go on".into()).await.unwrap();
+        let first = requests.lock().unwrap()[0]["messages"][0].to_string();
+        assert!(first.contains(&prompt), "{summary_works}: {first}");
+    }
+}
+
+#[tokio::test]
+async fn trimming_the_context_keeps_the_latest_request_it_covers() {
+    let root = tempfile::tempdir().unwrap();
+    let prompt = long_request();
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![Ok(text_provider_response("done", None))],
+        10_000,
+    );
+    agent.active_model.context_window = Some(60_000);
+    let answer = |text: String| Message::assistant_blocks(vec![ContentBlock::Text { text }]);
+    agent.messages = vec![
+        Message::user_text("question 0".into()),
+        answer("answer 0".into()),
+        Message::user_text(prompt.clone()),
+        answer("x".repeat(300_000)),
+    ];
+
+    agent.submit("go on".into()).await.unwrap();
+
+    let first = requests.lock().unwrap()[0]["messages"][0].to_string();
+    assert!(first.contains(&prompt), "{first}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_summary_request_is_retried_after_a_temporary_failure() {
+    for (failures, used_llm) in [(5, true), (6, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut responses = (0..failures).map(|_| status(503)).collect::<Vec<_>>();
+        responses.push(Ok(text_provider_response(
+            "1. User request: all of it",
+            None,
+        )));
+        let (mut agent, requests) = scripted_agent(root.path(), responses, 1_000);
+        for turn in 0..20 {
+            agent
+                .messages
+                .push(Message::user_text(format!("question {turn}")));
+            agent
+                .messages
+                .push(Message::assistant_blocks(vec![ContentBlock::Text {
+                    text: format!("answer {turn}"),
+                }]));
+        }
+        let report = agent.compact().await.unwrap();
+        assert_eq!(report.used_llm, used_llm, "{failures} failures");
+        assert_eq!(requests.lock().unwrap().len(), 6);
+    }
 }
 
 #[tokio::test]

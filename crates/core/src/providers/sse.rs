@@ -1,7 +1,31 @@
-use crate::providers::error::ProviderError;
+use crate::providers::error::{ProviderError, transport};
+
+/// Passes each event of `response` to `apply`, which returns whether the
+/// event that ends the reply has arrived. From then on the reply is whole,
+/// so a body that breaks off later loses only its own end. Every other
+/// break is an error, and the reply is asked for again.
+pub(crate) async fn read_events(
+    mut response: reqwest::Response,
+    mut apply: impl FnMut(&str) -> Result<bool, ProviderError>,
+) -> Result<(), ProviderError> {
+    let mut parser = SseParser::default();
+    let mut ended = false;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                for event in parser.push(&chunk)? {
+                    ended = apply(&event)?;
+                }
+            }
+            Ok(None) => return parser.finish(),
+            Err(_) if ended => return Ok(()),
+            Err(err) => return Err(transport(err)),
+        }
+    }
+}
 
 #[derive(Default)]
-pub(crate) struct SseParser {
+struct SseParser {
     buffer: Vec<u8>,
     /// Byte offset the next boundary scan resumes from, so repeated pushes
     /// of partial events do not rescan the whole buffer each time.
@@ -9,7 +33,7 @@ pub(crate) struct SseParser {
 }
 
 impl SseParser {
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
         if self.buffer.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
             return Err(ProviderError::Stream("SSE buffer exceeded 4 MiB".into()));
         }
@@ -33,9 +57,10 @@ impl SseParser {
         Ok(events)
     }
 
-    pub(crate) fn finish(&mut self) -> Result<Option<String>, ProviderError> {
+    /// Checks, once the body ended, that it ended with a whole event.
+    fn finish(&self) -> Result<(), ProviderError> {
         if self.buffer.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         Err(ProviderError::Stream("Incomplete SSE event at EOF".into()))
     }

@@ -1472,13 +1472,8 @@ impl AgentService {
                 "Summary coverage exceeds conversation history; original state preserved",
             ));
         }
-        // State saved before the boundary was recorded cannot say which kept
-        // turns came after the summary, so none of their thinking is resent.
-        if let Some(summary) = &mut self.summary_state.summary
-            && summary.thinking_valid_from.is_none()
-        {
-            summary.thinking_valid_from = Some(self.messages.len());
-            repaired = true;
+        if let Some(summary) = &mut self.summary_state.summary {
+            repaired |= summary.fill_in_missing(&self.messages);
         }
         *self.session_usage.lock().unwrap_or_else(|e| e.into_inner()) = SessionUsage::default();
         Ok(repaired)
@@ -1780,114 +1775,128 @@ impl AgentService {
         for message in plan.take_replay_warnings() {
             emit(&mut on_progress, ActivityKind::Warning { message });
         }
-        if self.should_auto_compact()? {
-            on_progress(AgentProgress::CompactionStarted);
-            emit(&mut on_progress, ActivityKind::CompactionStarted);
-            match self.run_compaction().await {
-                Ok(report) => {
-                    if let Some(reason) = &report.fallback_reason {
-                        emit(
-                            &mut on_progress,
-                            ActivityKind::Warning {
-                                message: reason.clone(),
-                            },
-                        );
-                    }
-                    on_progress(AgentProgress::CompactionFinished {
-                        covered_messages: report.covered_messages,
-                        used_llm: report.used_llm,
-                    });
-                    emit(&mut on_progress, report.finished);
-                }
-                // Compaction must never block the conversation; the
-                // budget-based trimming below still bounds the prompt.
-                Err(AgentError::NothingToCompact) => {}
-                Err(err) => emit(
-                    &mut on_progress,
-                    ActivityKind::Warning {
-                        message: format!("Auto-compaction failed: {err}"),
-                    },
-                ),
-            }
-        }
-        let prepared_context = prepare_context_messages(
-            &self.messages,
-            &self.summary_state,
-            self.context_budget(),
-            &self.active_model.id,
-            &self.tools,
-        )?;
-        let initial_len = prepared_context.messages.len();
-        let mut context_messages = prepared_context.messages;
+        let mut compact = self.should_auto_compact()?;
         let edit_origin = crate::tools::edit_history::EditOrigin {
             session_id: self.session_id.clone(),
             turn_id,
         };
         let client = self.client.get()?;
-        let turn_context = TurnContext {
-            provider: self.provider.as_ref(),
-            client: &client,
-            model: &self.active_model.id,
-            system: &self.system_prompt,
-            project_instructions: self.project_instructions.as_deref().unwrap_or(""),
-            context_window: self.context_window(),
-            max_tokens: self.max_tokens,
-            estimate_scale: self.estimate_scale,
-            compaction: (
-                self.compaction_provider
-                    .as_deref()
-                    .unwrap_or(self.provider.as_ref()),
-                &self.compaction_model,
-            ),
-            rounds_done: 0,
-            tools: &self.tools,
-            subagents: &self.subagents,
-            workspace_root: &self.workspace_root,
-            edit_origin: Some(&edit_origin),
-            session_id: &self.session_id,
-            request_session: &self.request_session,
-            control: &self.control,
-            settings: &self.settings,
-            clock,
-            web_search: self.web_search.as_ref(),
-            mcp: self.mcp.registry(),
-        };
-        let raw_len = self.messages.len();
-        let active_model = self.selected_model.clone();
-        let session_name = self.session_name.clone();
-        let request_session = self.request_session.clone();
-        self.summary_state = prepared_context.summary_state;
-        let path = &self.conversation_path();
-        let raw_messages = &mut self.messages;
-        let summary = &self.summary_state;
-        let events = &mut self.events;
-        let mut checkpoint = |context: &[Message],
-                              event: serde_json::Value|
-         -> std::io::Result<()> {
-            raw_messages.truncate(raw_len);
-            raw_messages.extend_from_slice(&context[initial_len..]);
-            events.push(serde_json::json!({"sequence":events.len(),"turn_id":turn_id,"message_offset":raw_messages.len(),"event":event}));
-            session::save_conversation(
-                path,
-                &ConversationStateRef {
-                    schema_version: 1,
-                    messages: raw_messages,
-                    events,
-                    summary_state: summary,
-                    active_model: active_model.as_deref(),
-                    name: session_name.as_deref(),
-                    request_session: Some(&request_session),
-                },
+        let mut rounds_done = 0;
+        // What the model said before its history was last summarized.
+        let mut earlier_text = Vec::new();
+        let result = loop {
+            if compact && let Err(err) = self.compact_for_turn(clock, &mut on_progress).await {
+                break Err(err);
+            }
+            let prepared_context = prepare_context_messages(
+                &self.messages,
+                &self.summary_state,
+                self.context_budget(),
+                &self.active_model.id,
+                &self.tools,
+            );
+            let prepared_context = match prepared_context {
+                Ok(prepared) => prepared,
+                Err(err) if rounds_done == 0 => return Err(err.into()),
+                // The turn has begun, so it ends as a failed one below.
+                Err(err) => break Err(err.into()),
+            };
+            let initial_len = prepared_context.messages.len();
+            let mut context_messages = prepared_context.messages;
+            let turn_context = TurnContext {
+                provider: self.provider.as_ref(),
+                client: &client,
+                model: &self.active_model.id,
+                system: &self.system_prompt,
+                project_instructions: self.project_instructions.as_deref().unwrap_or(""),
+                context_window: self.context_window(),
+                max_tokens: self.max_tokens,
+                estimate_scale: self.estimate_scale,
+                compaction: (
+                    self.compaction_provider
+                        .as_deref()
+                        .unwrap_or(self.provider.as_ref()),
+                    &self.compaction_model,
+                ),
+                rounds_done,
+                tools: &self.tools,
+                subagents: &self.subagents,
+                workspace_root: &self.workspace_root,
+                edit_origin: Some(&edit_origin),
+                session_id: &self.session_id,
+                request_session: &self.request_session,
+                control: &self.control,
+                settings: &self.settings,
+                clock,
+                web_search: self.web_search.as_ref(),
+                mcp: self.mcp.registry(),
+            };
+            let raw_len = self.messages.len();
+            let active_model = self.selected_model.clone();
+            let session_name = self.session_name.clone();
+            let request_session = self.request_session.clone();
+            self.summary_state = prepared_context.summary_state;
+            let path = &self.conversation_path();
+            let raw_messages = &mut self.messages;
+            let summary = &self.summary_state;
+            let events = &mut self.events;
+            let mut checkpoint = |context: &[Message],
+                                  event: serde_json::Value|
+             -> std::io::Result<()> {
+                raw_messages.truncate(raw_len);
+                raw_messages.extend_from_slice(&context[initial_len..]);
+                events.push(serde_json::json!({"sequence":events.len(),"turn_id":turn_id,"message_offset":raw_messages.len(),"event":event}));
+                session::save_conversation(
+                    path,
+                    &ConversationStateRef {
+                        schema_version: 1,
+                        messages: raw_messages,
+                        events,
+                        summary_state: summary,
+                        active_model: active_model.as_deref(),
+                        name: session_name.as_deref(),
+                        request_session: Some(&request_session),
+                    },
+                )
+            };
+            let result = run_agent_turn(
+                &turn_context,
+                &mut context_messages,
+                Some(&mut plan),
+                &mut on_progress,
+                &mut checkpoint,
             )
+            .await;
+            let Err(AgentError::ContextFull {
+                rounds_done: done,
+                estimate_scale,
+                ..
+            }) = &result
+            else {
+                break result;
+            };
+            self.estimate_scale = *estimate_scale;
+            // The window filled in the middle of the turn, so it goes on from
+            // a summary. A loop that got no answer since the last one would
+            // fill the window again.
+            if self.messages.len() == raw_len {
+                break result;
+            }
+            rounds_done = *done;
+            earlier_text.extend(
+                self.messages[raw_len..]
+                    .iter()
+                    .filter(|message| matches!(message.role, crate::conversation::Role::Assistant))
+                    .map(|message| match &message.content {
+                        crate::conversation::MessageContent::Blocks(blocks) => {
+                            crate::agent::turn::extract_text(blocks)
+                        }
+                        crate::conversation::MessageContent::Text(text) => text.clone(),
+                    })
+                    .filter(|text| !text.is_empty()),
+            );
+            compact = true;
         };
-        let result = run_agent_turn(
-            &turn_context,
-            &mut context_messages,
-            Some(&mut plan),
-            &mut on_progress,
-            &mut checkpoint,
-        )
-        .await;
         // The live plan and the replay of what was saved must agree. A failed
         // turn may have applied a call whose result was not saved, so only a
         // finished turn is checked.
@@ -1913,9 +1922,9 @@ impl AgentService {
             ))
             .into());
         }
-        if let Err(AgentError::ContextFull(_)) = &result {
-            // The window filled in the middle of the turn. Compacting now
-            // makes the next message fit; the user decides how to go on.
+        if let Err(AgentError::ContextFull { .. }) = &result {
+            // The window filled again before the model answered. Compacting
+            // now makes the next message fit; the user decides how to go on.
             self.last_measured_usage = None;
             let compacted = match self.run_compaction().await {
                 Ok(report) => {
@@ -1930,8 +1939,17 @@ impl AgentService {
                     format!("Compaction also failed ({err}); start a new session with /clear.")
                 }
             };
-            if let Err(AgentError::ContextFull(message)) = result {
-                return Err(AgentError::ContextFull(format!("{message}. {compacted}")));
+            if let Err(AgentError::ContextFull {
+                message,
+                rounds_done,
+                estimate_scale,
+            }) = result
+            {
+                return Err(AgentError::ContextFull {
+                    message: format!("{message}. {compacted}"),
+                    rounds_done,
+                    estimate_scale,
+                });
             }
         }
         let outcome = result?;
@@ -1942,7 +1960,11 @@ impl AgentService {
             self.estimate_scale = scale;
         }
         Ok(AgentReply {
-            text: outcome.assistant_text_chunks.join("\n"),
+            text: earlier_text
+                .into_iter()
+                .chain(outcome.assistant_text_chunks)
+                .collect::<Vec<_>>()
+                .join("\n"),
             notices: outcome.notices,
         })
     }
@@ -1975,6 +1997,38 @@ impl AgentService {
             .unwrap_or_else(|e| e.into_inner())
             .observe(&ActivityClock::start(0).event(0, report.finished.clone()));
         Ok(report)
+    }
+
+    /// Compacts the history before or in the middle of a turn and reports
+    /// it. Only a cancel is an error, which ends the turn. A failure must
+    /// never block the conversation: preparing the context still bounds
+    /// the prompt.
+    async fn compact_for_turn(
+        &mut self,
+        clock: ActivityClock,
+        on_progress: &mut (impl FnMut(AgentProgress) + Send),
+    ) -> Result<(), AgentError> {
+        let activity = |kind| AgentProgress::Activity(clock.event(0, kind));
+        on_progress(AgentProgress::CompactionStarted);
+        on_progress(activity(ActivityKind::CompactionStarted));
+        match self.run_compaction().await {
+            Ok(report) => {
+                if let Some(message) = report.fallback_reason {
+                    on_progress(activity(ActivityKind::Warning { message }));
+                }
+                on_progress(AgentProgress::CompactionFinished {
+                    covered_messages: report.covered_messages,
+                    used_llm: report.used_llm,
+                });
+                on_progress(activity(report.finished));
+            }
+            Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+            Err(AgentError::NothingToCompact) => {}
+            Err(err) => on_progress(activity(ActivityKind::Warning {
+                message: format!("Auto-compaction failed: {err}"),
+            })),
+        }
+        Ok(())
     }
 
     fn should_auto_compact(&self) -> Result<bool, AgentError> {
@@ -3014,6 +3068,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turns_after_one_that_took_added_words_go_on_before_and_after_a_restart() {
+        let workspace = make_temp_dir("steering_next_turn");
+        let provider = ScriptedProvider::new(vec![
+            Ok(crate::providers::ProviderResponse {
+                message: crate::conversation::AgentMessageResponse {
+                    content: vec![ContentBlock::ToolUse {
+                        id: "l1".into(),
+                        name: "list_files".into(),
+                        input: json!({}),
+                    }],
+                    ..Default::default()
+                },
+                streamed_text: false,
+                usage: None,
+            }),
+            Ok(text_provider_response("Done, README too.", None)),
+            Ok(text_provider_response("Second answer.", None)),
+        ]);
+        let mut service =
+            service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+        service.task_control().steer("also check the README".into());
+        service.submit("look around".into()).await.unwrap();
+        let after_first = service.messages.clone();
+
+        let reply = service.submit("and now?".into()).await.unwrap();
+
+        assert_eq!(reply.text, "Second answer.");
+        assert_eq!(service.messages[..after_first.len()], after_first[..]);
+        drop(service);
+
+        let provider = ScriptedProvider::new(vec![Ok(text_provider_response("Third.", None))]);
+        let mut restarted =
+            service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+        restarted.restore_state().unwrap();
+        assert_eq!(restarted.messages[..after_first.len()], after_first[..]);
+        assert_eq!(
+            restarted.submit("once more".into()).await.unwrap().text,
+            "Third."
+        );
+    }
+
+    #[tokio::test]
     async fn words_added_to_a_turn_that_ends_without_tools_are_left_for_the_next() {
         let workspace = make_temp_dir("steering_left");
         let provider = ScriptedProvider::new(vec![Ok(text_provider_response("hi", None))]);
@@ -3565,6 +3661,56 @@ mod tests {
             let request = requests.lock().unwrap()[0].clone();
             assert!(sent_thinking(&request).is_empty());
             assert_tool_pairs(&request);
+        }
+
+        #[tokio::test]
+        async fn a_summary_saved_without_the_latest_request_gets_it_back() {
+            let workspace = make_temp_dir("latest_request_restart");
+            let (mut service, _) = scripted(
+                workspace.path(),
+                vec![
+                    Ok(text_provider_response("1. User request: summary", None)),
+                    response(thinking_then_text("sig-new")),
+                ],
+                history(8),
+                None,
+            );
+            // Covers the first four turns, whose latest request is the
+            // fourth.
+            assert_eq!(service.compact().await.unwrap().covered_messages, 16);
+            service.submit("next".into()).await.unwrap();
+            let path = service.conversation_path();
+            drop(service);
+            let mut old: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            old["summary_state"]["summary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("latest_request");
+            std::fs::write(&path, old.to_string()).unwrap();
+
+            let (mut restarted, requests) = scripted(
+                workspace.path(),
+                vec![
+                    response(thinking_then_text("sig-after")),
+                    response(thinking_then_text("sig-last")),
+                ],
+                Vec::new(),
+                None,
+            );
+            restarted.restore_state().unwrap();
+            restarted.submit("after restart".into()).await.unwrap();
+            restarted.submit("again".into()).await.unwrap();
+
+            let requests = requests.lock().unwrap();
+            let summary = requests[0]["messages"][0].to_string();
+            assert!(summary.contains("request 0"), "{summary}");
+            assert!(summary.contains("request 3"), "{summary}");
+            // The saved thinking was produced after a summary without it,
+            // so only what comes after it goes back, with the same summary.
+            assert!(sent_thinking(&requests[0]).is_empty());
+            assert_eq!(sent_thinking(&requests[1]), ["sig-after"]);
+            assert_eq!(requests[1]["messages"][0], requests[0]["messages"][0]);
         }
     }
 

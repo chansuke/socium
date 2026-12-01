@@ -12,6 +12,7 @@ use crate::dispatch::{ToolCall, run_tool_call_on_blocking_thread};
 use crate::error::AgentError;
 use crate::plan::PlanLedger;
 use crate::progress::AgentProgress;
+use crate::providers::error::ProviderError;
 use crate::providers::{Provider, ProviderEvent, TokenUsage};
 use crate::tool_error::ToolError;
 use serde_json::Value;
@@ -77,7 +78,10 @@ pub(crate) struct TurnOutcome {
 }
 
 /// Further attempts after a retryable failure before any output arrived.
-const MAX_RETRIES: u32 = 3;
+pub(super) const MAX_RETRIES: u32 = 5;
+/// Times in a row a reply that broke off is asked for again. Fewer, since
+/// each broken reply may be charged for the output it already sent.
+const MAX_REASKS: u32 = 3;
 /// Replaces the user message that holds this round's tool results, which the
 /// round pushed before its first tool ran.
 fn set_round_results(messages: &mut [Message], results: &[ContentBlock]) {
@@ -88,6 +92,13 @@ fn set_round_results(messages: &mut [Message], results: &[ContentBlock]) {
 }
 
 const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long to wait before the `attempt`-th retry, from 1.
+pub(super) fn retry_delay(err: &ProviderError, attempt: u32) -> std::time::Duration {
+    err.retry_after()
+        .unwrap_or(std::time::Duration::from_secs(1 << attempt))
+        .min(MAX_RETRY_DELAY)
+}
 
 /// `plan` is the main agent's plan, lent for this turn; a subagent's turn
 /// gets `None` and is never offered `update_plan`. `TurnContext` stays
@@ -110,29 +121,20 @@ where
     let mut last_usage = None;
     let mut notices = Vec::new();
     let mut estimate_scale = None;
-    let max_rounds = if supports_tools { MAX_TOOL_ROUNDS } else { 1 };
+    let mut interruptions = 0;
     let clock = ctx.clock;
-    for round in ctx.rounds_done..max_rounds {
+    for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
         let emit = |on_progress: &mut F, kind: ActivityKind| {
             on_progress(AgentProgress::Activity(clock.event(round_number, kind)));
         };
-        on_progress(AgentProgress::ModelRequestStarted {
-            round: round_number,
-            provider: ctx.provider.label(),
-        });
-        emit(
-            on_progress,
-            ActivityKind::RoundStarted {
-                model: ctx.model.to_string(),
-            },
-        );
         validate_protocol(messages)?;
         let budget =
             crate::agent::context::resolve_context_budget(ctx.context_window, ctx.max_tokens)
                 .with_scale(estimate_scale.unwrap_or(ctx.estimate_scale));
         let limit = budget.input_budget_tokens();
         let mut estimate = budget.estimate(ctx.model, messages, ctx.tools);
+        let mut output_cut = false;
         if estimate > limit
             && let Some(Message {
                 content: crate::conversation::MessageContent::Blocks(results),
@@ -148,20 +150,39 @@ where
                 estimate - limit,
                 budget.estimate_scale,
             );
-            if crate::agent::context::shrink_tool_results(results, excess) > 0 {
-                emit(
-                    on_progress,
-                    ActivityKind::Warning {
-                        message: "Tool output was cut to fit the context window".into(),
-                    },
-                );
+            output_cut = crate::agent::context::shrink_tool_results(results, excess) > 0;
+            if output_cut {
                 estimate = budget.estimate(ctx.model, messages, ctx.tools);
             }
         }
         if estimate > limit {
-            return Err(AgentError::ContextFull(format!(
-                "The context window filled during the tool loop (about {estimate} of {limit} tokens)"
-            )));
+            return Err(AgentError::ContextFull {
+                message: format!(
+                    "The context window filled during the tool loop (about {estimate} of {limit} tokens)"
+                ),
+                rounds_done: round,
+                estimate_scale: budget.estimate_scale,
+            });
+        }
+        // Only a request that will be sent starts its round: one that does
+        // not fit is sent in this same round once the history is summarized.
+        on_progress(AgentProgress::ModelRequestStarted {
+            round: round_number,
+            provider: ctx.provider.label(),
+        });
+        emit(
+            on_progress,
+            ActivityKind::RoundStarted {
+                model: ctx.model.to_string(),
+            },
+        );
+        if output_cut {
+            emit(
+                on_progress,
+                ActivityKind::Warning {
+                    message: "Tool output was cut to fit the context window".into(),
+                },
+            );
         }
         let estimated_input = crate::agent::context::estimate_request_tokens(
             ctx.model,
@@ -184,7 +205,7 @@ where
         )
         .in_session(ctx.request_session);
         let mut attempt = 0;
-        let result = loop {
+        let (result, received) = loop {
             let mut round_activity = RoundActivity::start();
             let mut received = false;
             let mut on_delta = |event: ProviderEvent| {
@@ -216,18 +237,15 @@ where
                 _ = ctx.control.cancelled() => Err(AgentError::Cancelled),
                 result = ctx.provider.send_message(ctx.client, &message_request, &mut on_delta) => result.map_err(AgentError::from),
             };
-            // Retry only while nothing was shown, so the user never sees a
-            // reply restart; the request has no side effects of its own.
+            // Nothing was shown, so the retry stays in this round; the
+            // request has no side effects of its own.
             if let Err(AgentError::Provider(err)) = &result
                 && err.is_retryable()
                 && !received
                 && attempt < MAX_RETRIES
             {
                 attempt += 1;
-                let delay = err
-                    .retry_after()
-                    .unwrap_or(std::time::Duration::from_secs(1 << attempt))
-                    .min(MAX_RETRY_DELAY);
+                let delay = retry_delay(err, attempt);
                 emit(
                     on_progress,
                     ActivityKind::Warning {
@@ -241,7 +259,7 @@ where
                 );
                 ctx.control.pause(delay).await;
                 if ctx.control.is_cancelled() {
-                    break Err(AgentError::Cancelled);
+                    break (Err(AgentError::Cancelled), received);
                 }
                 continue;
             }
@@ -250,9 +268,41 @@ where
             for kind in round_activity.finish(None, result.as_ref().ok().and_then(|r| r.usage)) {
                 emit(on_progress, kind);
             }
-            break result;
+            break (result, received);
         };
+        // A reply that broke off is in neither the history nor the saved
+        // intent, and none of its calls ran, so the same request is safe to
+        // send again. It is a round of its own, so the last round has no
+        // other attempt: what was shown of the broken one stays, and its
+        // call counts as one without usage.
+        if let Err(AgentError::Provider(err)) = &result
+            && err.is_retryable()
+            && received
+            && interruptions < MAX_REASKS
+            && round_number < MAX_TOOL_ROUNDS
+        {
+            interruptions += 1;
+            let delay = std::time::Duration::from_secs(1 << interruptions);
+            let message = format!(
+                "The reply broke off ({err}); asking again in {}s (attempt {} of {})",
+                delay.as_secs(),
+                interruptions + 1,
+                MAX_REASKS + 1
+            );
+            emit(
+                on_progress,
+                ActivityKind::Warning {
+                    message: message.clone(),
+                },
+            );
+            on_progress(AgentProgress::ReplyInterrupted { message });
+            if !ctx.control.pause(delay).await {
+                return Err(AgentError::Cancelled);
+            }
+            continue;
+        }
         let response = result?;
+        interruptions = 0;
         if let Some(usage) = response.usage {
             last_usage = Some(usage);
             estimate_scale =
@@ -878,7 +928,11 @@ pub(crate) fn repair_incomplete_tools(messages: &mut Vec<Message>) -> bool {
             _ => Vec::new(),
         };
         if !ids.is_empty() {
-            let has_results = messages.get(i+1).is_some_and(|m| matches!(&m.content,MessageContent::Blocks(b) if matches!(m.role,Role::User) && b.iter().all(|b| matches!(b,ContentBlock::ToolResult{..}))));
+            // Only a round's results message holds blocks, words the user
+            // added mid-turn among them; a prompt is plain text.
+            let has_results = messages.get(i + 1).is_some_and(|m| {
+                matches!(m.role, Role::User) && matches!(m.content, MessageContent::Blocks(_))
+            });
             if !has_results {
                 messages.insert(i + 1, Message::user_blocks(Vec::new()));
                 repaired = true;

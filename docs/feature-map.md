@@ -10,7 +10,7 @@ read [Using Socium](usage.md) for how each feature behaves.
 
 | Feature | How a user reaches it | Code | Checked by |
 |---|---|---|---|
-| Ask and get an answer | Type in the composer and press Enter | `crates/tui/src/app.rs`, `crates/tui/src/agent_task.rs`, `crates/core/src/agent/turn.rs`, `crates/core/src/providers/` | `a_turn_prints_only_versioned_json_lines_and_its_result` |
+| Ask and get an answer | Type in the composer and press Enter | `crates/tui/src/app.rs`, `crates/tui/src/agent_task.rs`, `crates/core/src/agent/turn.rs`, `crates/core/src/providers/` | `crates/tui/scenarios/interrupted-reply.toml`, `a_turn_prints_only_versioned_json_lines_and_its_result`, `a_reply_that_breaks_off_is_asked_for_again_in_a_new_round` |
 | Composer editing | Typing, Shift+Enter or Alt+Enter for a new line, Up and Down for history, Esc and E | `crates/tui/src/app.rs`, `crates/tui/src/input_history.rs` | `crates/tui/scenarios/composer-modes.toml`, `crates/tui/scenarios/multiline-input.toml`, `crates/tui/scenarios/wide-text.toml` |
 | Slash commands | `/` in the composer | `crates/tui/src/slash_command.rs` | `crates/tui/scenarios/slash-commands.toml` |
 | Approvals | A prompt before a command, a commit, or a sensitive edit or read: allow once, allow for the session, or deny | `crates/core/src/approval.rs`, `crates/core/src/access.rs`, `crates/core/src/control.rs`, `crates/core/src/dispatch.rs`, `crates/tui/src/approval.rs` | `approvals_follow_the_model_of_answers_grants_and_cancellation`, `a_session_answer_grants_what_was_offered_and_nothing_else`, `arrows_move_the_choice_and_enter_confirms_it`, `a_call_that_needs_approval_is_refused_and_the_model_is_told_why` |
@@ -22,7 +22,7 @@ read [Using Socium](usage.md) for how each feature behaves.
 | Sessions | `socium -c`, `socium -r`, `/resume`, `/rename`, `/clear` | `crates/core/src/session.rs`, `crates/tui/src/session_picker.rs` | `the_legacy_conversation_and_its_activity_move_into_a_session`, `rows_show_age_count_and_preview_and_scroll_to_the_selection` |
 | Rewind | `/rewind` to go back to an earlier prompt | `crates/core/src/lib.rs`, `crates/tui/src/rewind_picker.rs` | `closing_the_picker_keeps_the_conversation` |
 | Model choice | `/model`, and Tab to complete an alias | `crates/core/src/models.rs`, `crates/tui/src/model_picker.rs` | `the_picker_opens_on_the_active_model_and_moves_within_bounds` |
-| Compaction | `/compact`, or automatically when the context fills | `crates/core/src/agent/compaction.rs` | `compaction_threshold_uses_the_lowest_of_model_default_and_ratio` |
+| Compaction | `/compact`, or automatically when the context fills | `crates/core/src/agent/compaction.rs`, `crates/core/src/agent/context.rs`, `crates/core/src/state.rs` | `crates/tui/scenarios/compaction.toml`, `compaction_threshold_uses_the_lowest_of_model_default_and_ratio`, `the_current_request_survives_every_compaction_of_its_turn_and_a_restart` |
 | Instruction files | `AGENTS.md` in the workspace | `crates/core/src/instructions.rs` | `agents_md_and_exposed_directories_are_added` |
 | Web search | Turned on in `config.toml` | `crates/core/src/tools/web_search.rs` | `results_come_back_with_their_sources_and_the_query_as_written` |
 | Token use and cost | The footer | `crates/core/src/usage.rs` | `rounds_add_up_per_model_including_subagents` |

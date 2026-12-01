@@ -18,6 +18,14 @@ pub enum AgentError {
     #[error("Nothing to compact: the conversation is already within the retained window")]
     NothingToCompact,
     /// The window filled during a tool loop; the message says what next.
-    #[error("{0}")]
-    ContextFull(String),
+    #[error("{message}")]
+    ContextFull {
+        message: String,
+        /// Rounds the turn has used, so a loop that goes on after its
+        /// history is summarized numbers its rounds from there.
+        rounds_done: usize,
+        /// Measured input tokens per estimated token, as the turn last
+        /// measured it, so what goes on fits by the same measure.
+        estimate_scale: f32,
+    },
 }

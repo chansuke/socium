@@ -158,6 +158,11 @@ struct ToolUseBlockState {
 }
 
 impl StreamingMessageBuilder {
+    /// Whether `message_stop` arrived.
+    pub(super) fn ended(&self) -> bool {
+        self.stopped
+    }
+
     pub(super) fn apply_event(
         &mut self,
         raw_event: &str,

@@ -12,7 +12,10 @@ pub const MAX_READ_OUTPUT_CHARACTERS: usize = 80_000;
 pub const MAX_LINE_CHARACTERS: usize = 2_000;
 /// Diff lines an edit result shows; the change itself is never cut.
 pub const MAX_EDIT_DIFF_LINES: usize = 80;
-pub const MAX_TOOL_ROUNDS: usize = 20;
+/// A backstop for a model that never stops calling tools, not a budget for
+/// the work: a turn that reaches it fails, so it is far above what long
+/// tasks need.
+pub const MAX_TOOL_ROUNDS: usize = 200;
 pub const MAX_LIST_ENTRIES: usize = 1000;
 pub const DEFAULT_SEARCH_RESULTS: usize = 50;
 pub const MAX_SEARCH_RESULTS: usize = 200;
@@ -67,7 +70,9 @@ pub const COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS: usize = 600;
 pub const COMPACTION_USER_MESSAGE_MAX_CHARACTERS: usize = 8_000;
 /// The whole transcript sent for compaction; the middle goes first.
 pub const COMPACTION_TRANSCRIPT_MAX_CHARACTERS: usize = 400_000;
-pub const MAX_FIRST_REQUEST_CHARACTERS: usize = 8_000;
+/// A request kept word for word beside the summary: the first one, and the
+/// latest one it covers.
+pub const MAX_KEPT_REQUEST_CHARACTERS: usize = 8_000;
 pub const COMPACTION_SYSTEM_PROMPT: &str = "You compact the conversation history of Socium, a coding agent. You receive the transcript of an agent session, possibly preceded by a summary of even earlier conversation in <previous_summary>. Merge everything into one summary with exactly these six sections:\n1. User request\n2. Files touched (use path:line where known)\n3. Decisions\n4. Errors and unresolved issues\n5. Verification: each check that was run with its result, and each check that is still to run\n6. Immediate next step\nThe transcript is newer than the previous summary: when it changes or corrects a requirement, decision or path, keep only the newer one. Keep each unresolved issue from the previous summary unless the transcript shows it resolved. Call a check passed only when the transcript shows it passing; a failing, cut off or never-run check stays open. Be specific and concise. Preserve exact file paths, command names, identifiers, and error messages. Output only the six numbered sections, with no preamble and no commentary.";
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Socium, a coding agent working inside the user's current workspace. Be concise and concrete.

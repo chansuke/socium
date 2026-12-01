@@ -35,6 +35,11 @@ pub(super) struct ChatStreamBuilder {
 }
 
 impl ChatStreamBuilder {
+    /// Whether `[DONE]` arrived.
+    pub(super) fn ended(&self) -> bool {
+        self.done
+    }
+
     pub(super) fn apply_chunk(
         &mut self,
         data: &str,

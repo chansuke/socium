@@ -177,9 +177,9 @@ for a retry. Exactly-once external side effects cannot be guaranteed across a cr
 Only complete streams with a valid block sequence, stop reason and `message_stop`
 can release tool calls. Truncated/token-limited responses fail explicitly. Context
 trimming preserves tool-use/result groups and treats the historical summary as
-user-level data. A request that still exceeds the estimated budget is rejected;
-provider-specific token estimation and automatic in-loop compaction remain future
-work in SOC-017.
+user-level data. A request that still exceeds the estimated budget after a
+compaction is rejected. Provider-specific token estimation, and compaction in the
+middle of a turn before the window fills, remain future work in SOC-017.
 
 ## Recovery and migration
 

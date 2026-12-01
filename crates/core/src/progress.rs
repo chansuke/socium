@@ -43,6 +43,11 @@ pub enum AgentProgress {
     ThinkingText {
         text: String,
     },
+    /// The reply broke off after some of it was shown, and the model is
+    /// asked again. What was shown stays; the new reply starts after it.
+    ReplyInterrupted {
+        message: String,
+    },
     ToolCallStarted {
         name: String,
     },

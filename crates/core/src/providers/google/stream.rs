@@ -42,6 +42,12 @@ pub(super) struct GoogleStreamBuilder {
 }
 
 impl GoogleStreamBuilder {
+    /// Whether a finish reason, or the reason the prompt was blocked,
+    /// arrived. Gemini has no other end; only usage may follow it.
+    pub(super) fn ended(&self) -> bool {
+        self.finish_reason.is_some()
+    }
+
     pub(super) fn apply_event(
         &mut self,
         data: &str,
