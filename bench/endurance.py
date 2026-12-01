@@ -9,22 +9,27 @@ same script from a loopback model on its own wire, in its headless mode.
 Step n of a script is a shell command that appends n to steps.log and prints
 a marker, sent through whichever shell tool the agent offers. The marker is
 worked out by the shell, so only the command's result holds it. The model
-picks the next step from the last marker in the history it is sent, as a real
-model would, so title requests and retries cannot shift the script. When an
-agent runs a command and loses its result, the model asks for that step
-again. A case's fault replaces the model's answer at one step, a set number
+picks the next step from the highest marker in the history it is sent, so
+title requests and retries cannot shift the script. When an agent runs a
+command and loses its newest result, the model asks for that step again. A case's fault replaces the model's answer at one step, a set number
 of times.
 
 A run passes only when the agent exits 0, steps.log holds every step once and
 in order, every planned fault was served, every request that offers the shell
-tool still holds the prompt or the model's summary, and the final reply is on
-stdout. A command that ran twice fails the run.
+tool still holds the prompt or the model's summary, no result is missing from
+those requests unless the model's summary stands for it, and the final reply
+is on stdout. A command that ran twice fails the run.
 
 The window cases give every agent a small context window and have each step
 print filler, so that the whole history cannot fit, and fail when the history
 never had to shrink. The model refuses a request over the window with its
 wire's own error. It answers a request to summarize the history with a fixed
-text and the last marker it was sent.
+text and the highest marker it was sent. No agent has gone over the window
+so far, so recovery from that refusal is not tested.
+
+test_endurance.py checks these rules with agents that each make one mistake.
+The cases were chosen after reading Socium's limits, and none were held back,
+so equal totals do not show that two agents are equally reliable.
 
 The agents run with their approvals off, and Codex and dsh with their
 sandboxes off as well. The only commands are the ones in this file, but run
@@ -35,6 +40,7 @@ usage: endurance.py AGENT=PATH [AGENT=PATH ...] [--case NAME ...] [--repeat N] -
        a comparison of two binaries
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -120,10 +126,19 @@ def history_of(body):
     return body.get("messages") or body.get("input") or []
 
 
-def last_finished(body):
-    """The last step whose result the agent sent back, or 0."""
-    markers = [int(n) for n in MARKER.findall(json.dumps(history_of(body)))]
-    return max(markers, default=0) // MARKER_FACTOR
+def finished_steps(body):
+    """The steps whose results, or a summary that ends with them, the agent
+    sent back, in order."""
+    return sorted({int(n) // MARKER_FACTOR for n in MARKER.findall(json.dumps(history_of(body)))})
+
+
+def lost_results(body):
+    """Whether results are missing that no summary stands for."""
+    steps = finished_steps(body)
+    if not steps:
+        return False
+    summarized = SUMMARY in json.dumps(history_of(body))
+    return steps != list(range(steps[0], steps[-1] + 1)) or (steps[0] > 1 and not summarized)
 
 
 def asks_for_summary(body):
@@ -217,6 +232,7 @@ class Script:
         self.summaries = 0
         self.refused = 0
         self.lost_task = False
+        self.lost_results = False
         self.lock = threading.Lock()
         self.requests = []
         self.side_requests = 0
@@ -230,7 +246,8 @@ class Script:
                 return Reply(f"refused{self.refused}", text=""), "window"
             if asks_for_summary(body):
                 self.summaries += 1
-                marker = f" Last result: finished-{last_finished(body) * MARKER_FACTOR}."
+                steps = finished_steps(body)
+                marker = f" Last result: finished-{steps[-1] * MARKER_FACTOR}." if steps else ""
                 reply = Reply(f"summary{self.summaries}", text=SUMMARY + marker)
                 if self.fault == "summary-503" and self.faults_left:
                     self.faults_left -= 1
@@ -243,6 +260,7 @@ class Script:
             sent = json.dumps(history_of(body))
             if PROMPT not in sent and SUMMARY not in sent:
                 self.lost_task = True
+            self.lost_results = self.lost_results or lost_results(body)
             parts = prompt_parts(body)
             kept = None
             if self.last_parts is not None:
@@ -257,7 +275,7 @@ class Script:
             request_id = str(len(self.requests))
             if len(self.requests) > 3 * self.steps + 20:
                 return Reply(request_id, text="The script was asked too often."), None
-            step = last_finished(body) + 1
+            step = max(finished_steps(body), default=0) + 1
             if step > self.steps:
                 return Reply(request_id, text=FINAL_REPLY), None
             command = f"echo {step} >> steps.log; echo finished-$(({step} * {MARKER_FACTOR}))"
@@ -470,6 +488,8 @@ def run_once(agent, binary, case):
         failure = "a planned fault was never served"
     elif script.lost_task:
         failure = "a request held neither the prompt nor the summary"
+    elif script.lost_results:
+        failure = "results were missing that no summary stands for"
     elif window and min(kept, default=1.0) == 1.0:
         failure = "the history never had to shrink"
     elif FINAL_REPLY not in text:
@@ -491,6 +511,10 @@ def run_once(agent, binary, case):
         "wall_ms": round(wall * 1000, 1),
         "output_tail": (text[-200:] + error_text[-300:]) if failure else "",
     }
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def main():
@@ -523,10 +547,13 @@ def main():
                       + f", {result['steps_done']}/{result['steps']} steps, "
                       f"{result['requests']} requests, {result['wall_ms']} ms", file=sys.stderr)
 
-    report = {"repeat": args.repeat, "load": os.getloadavg(), "agents": {}}
+    report = {"repeat": args.repeat, "load": os.getloadavg(), "bench_sha256": digest(__file__), "agents": {}}
     for label, by_case in runs.items():
         report["agents"][label] = {
-            "path": sides[label][1],
+            # The file may be a wrapper script; the real path also names its
+            # Nix store output.
+            "path": os.path.realpath(sides[label][1]),
+            "sha256": digest(sides[label][1]),
             "cases": {case: {
                 "passed": sum(r["passed"] for r in results),
                 "runs": len(results),
