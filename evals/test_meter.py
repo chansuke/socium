@@ -3,6 +3,7 @@ loopback provider and no key.
 
     nix develop -c python3 -m unittest evals/test_meter.py
 """
+import contextlib
 import http.client
 import json
 import socket
@@ -13,6 +14,7 @@ import unittest
 import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from meter import Budget, LedgerError, Meter, worst_cost  # noqa: E402
@@ -265,6 +267,19 @@ class Stops(MeterCase):
         meter.finish()
         self.assertEqual(meter.void, "overcharge")
         calling.join(5)
+
+    def test_a_provider_that_cannot_even_be_addressed_is_an_outage_and_not_a_hang(self):
+        meter = self.meter(Provider([]))
+        meter.upstream = urlsplit("http://127.0.0.1:not-a-port")
+        # Reading what the meter did, not how it answers, because a handler
+        # that fails answers nothing.
+        with contextlib.suppress(http.client.HTTPException, OSError):
+            self.send(meter)
+        finishing = threading.Thread(target=meter.finish, daemon=True)
+        finishing.start()
+        finishing.join(5)
+        self.assertFalse(finishing.is_alive(), "finish waits for a call that was never sent")
+        self.assertEqual((meter.void, meter.finish()["unreported_calls"]), ("outage", 1))
 
     def test_a_ledger_that_cannot_be_written_stops_everything(self):
         provider = Provider(RESPONSES)

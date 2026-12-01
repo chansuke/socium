@@ -375,7 +375,7 @@ def make_handler(meter):
                 "tools": request.tools, "asked": request.asked, "sent": request.sent,
             }
             kind = http.client.HTTPSConnection if meter.upstream.scheme == "https" else http.client.HTTPConnection
-            connection = kind(meter.upstream.netloc, timeout=READ_TIMEOUT)
+            connection = None
             headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01",
                        "Authorization": f"Bearer {meter.key}", "x-api-key": meter.key,
                        "User-Agent": "harness-eval", "Accept-Encoding": "identity"}
@@ -383,6 +383,7 @@ def make_handler(meter):
             # Until the reply shows otherwise.
             outage = True
             try:
+                connection = kind(meter.upstream.netloc, timeout=READ_TIMEOUT)
                 connection.request("POST", path, request.body, headers)
                 reply = connection.getresponse()
                 call["status"] = reply.status
@@ -430,7 +431,8 @@ def make_handler(meter):
                 call["error"] = type(error).__name__
                 self.close_connection = True
             finally:
-                connection.close()
+                if connection:
+                    connection.close()
                 call["seconds"] = round(time.monotonic() - started, 2)
                 if outage:
                     meter.stop("outage", void=True)
