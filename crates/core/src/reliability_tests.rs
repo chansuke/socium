@@ -1732,6 +1732,32 @@ async fn trimming_the_context_keeps_the_latest_request_it_covers() {
     assert!(first.contains(&prompt), "{first}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_summary_request_is_retried_after_a_temporary_failure() {
+    for (failures, used_llm) in [(5, true), (6, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut responses = (0..failures).map(|_| status(503)).collect::<Vec<_>>();
+        responses.push(Ok(text_provider_response(
+            "1. User request: all of it",
+            None,
+        )));
+        let (mut agent, requests) = scripted_agent(root.path(), responses, 1_000);
+        for turn in 0..20 {
+            agent
+                .messages
+                .push(Message::user_text(format!("question {turn}")));
+            agent
+                .messages
+                .push(Message::assistant_blocks(vec![ContentBlock::Text {
+                    text: format!("answer {turn}"),
+                }]));
+        }
+        let report = agent.compact().await.unwrap();
+        assert_eq!(report.used_llm, used_llm, "{failures} failures");
+        assert_eq!(requests.lock().unwrap().len(), 6);
+    }
+}
+
 #[tokio::test]
 async fn the_first_request_survives_compaction_word_for_word() {
     let root = tempfile::tempdir().unwrap();
