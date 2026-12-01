@@ -2,13 +2,21 @@
 
 Fixed tasks for measuring a change to prompts, tools, or limits against the
 same requests. Each task in `tasks/` has a `repo/` copied into a fresh Git
-repository, one or more requests, a check the agent never sees, and the paths
-the task may change. `run.py` runs Socium on each with
+repository, one or more requests, a check that is kept out of that
+repository, and the paths the task may change. `run.py` runs Socium on each with
 `socium -p --output-format stream-json` (ADR 17, ADR 19), continuing the
 same session with `-c -p` for tasks with several turns.
 
 A run passes only when its check passes and nothing outside the task's
 `allowed_changes` changed. The agent's own report of success is not used.
+
+The checks are not hidden from an agent that looks for them. `nix develop`
+and `nix build` copy this repository, with every check and solution, to
+`/nix/store/*-source`, and Socium's sandbox can read the store. `run.py` does
+not prevent this, but `run_harnesses.py` does. A check also imports and runs
+the code that the agent wrote, so that code can read the check or end it
+early. `run.py` runs checks on this machine with your environment, keys
+included. `run_harnesses.py` runs them in a container without either.
 
 ## Running
 
@@ -87,7 +95,7 @@ which do. Keep the two kinds in separate files.
 `run_harnesses.py` runs the same tasks and checks with Socium, Codex, and dsh
 ([deepseek-harness](https://github.com/shiguredo/deepseek-harness)) on
 DeepSeek's `deepseek-flash`, at high reasoning effort. It writes one file per
-side for `compare.py`. The comment at the top says how each side is run.
+side for `compare.py`.
 
 ```sh
 nix develop -c python3 evals/run_harnesses.py socium=head/bin/socium \
@@ -97,27 +105,134 @@ nix develop -c python3 evals/run_harnesses.py socium=head/bin/socium \
 python3 evals/compare.py results/socium.jsonl results/codex.jsonl
 ```
 
-- The paths to Codex and dsh must exist on this machine. Codex must come from
-  the Nix store. The directory that holds `dsh` is mounted in the container,
-  and everything it starts must be in the image.
-- `IMAGE` needs Python 3 at `/usr/bin/python3` and a built dsh.
+- Socium and Codex must come from the Nix store. `dsh` is one file that
+  starts the dsh built in the image.
+- `IMAGE` must already be on this machine and hold a built dsh. It is never
+  pulled.
 - `models.json` is the model catalog in DeepSeek's
   [setup for Codex](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/).
-- All model calls go through `meter.py`, which alone holds
-  `DEEPSEEK_API_KEY`. It reserves the most a call can cost before sending it,
-  so the money in the ledger cannot pass `--budget-usd`. Keep one ledger for
-  all runs that share a budget.
-- Costs use DeepSeek's peak prices at any hour, so they are upper bounds.
-- When the budget runs out, or the provider refuses the account (such as 402
-  for an empty balance), the evaluation stops. Runs that it cut off are left
-  out, not counted as failures.
-- The records have no tool errors, argument errors, or refused approvals,
-  because the harnesses do not report them in the same way. `compare.py`
-  shows argument errors as 0 for these files, which is not a measurement.
+- It needs Docker, a systemd user session, and a `bwrap` on `PATH` that may
+  create user namespaces.
 
-Socium runs on this machine in its own sandbox, and the other two run in a
-container. `seconds` therefore includes starting the container, and
-`model_seconds` covers only the model calls.
+### Before you pay
+
+Rehearse the whole flow against a loopback model that writes each task's
+solution:
+
+```sh
+nix develop -c python3 evals/rehearsal_model.py --port-file port --log requests.jsonl &
+nix develop -c python3 evals/run_harnesses.py ... --ledger rehearsal.jsonl \
+  --out-dir rehearsal --upstream "http://127.0.0.1:$(cat port)"
+```
+
+Only the default upstream ever gets the key. Use another ledger and folder
+than for paid runs. In the results, check that `refusals` and `failed_calls`
+are empty, and that `sent` and `offered_tools` are what you expect. The log
+shows what each agent's shell could see. A loopback model cannot show whether
+DeepSeek accepts the rebuilt requests. Start with one paid task, and go on
+only when its `failed_calls` is empty.
+
+### What each run can reach
+
+- The runner takes the key, and every other secret, out of its environment
+  before it starts anything. It passes none of them on, and other programs of
+  your user cannot look into its process. Only `meter.py`, inside the runner,
+  uses the key.
+- Agents and checks run in containers without a network, with only their own
+  files. An agent's one way out is the meter's socket. Socium cannot run in
+  Docker without weakening it, because its sandbox needs user namespaces. It
+  runs in bubblewrap with its own sandbox inside, and Codex, dsh, and all
+  checks run in Docker. Both kinds have the same limits on memory and
+  processes.
+- Of the Nix store, a container sees only the store paths that its tools and
+  agent need. Before anything runs, each side's container is searched for
+  copies of the answers, and nothing runs if one is found.
+- The host reads what an agent leaves without following links, opening
+  anything but plain files, or running Git.
+
+### What every side gets
+
+The meter sends every call with the same output cap, thinking turned on, the
+same effort, and no sampling settings. `asked_for` holds what the agent asked
+for, and `sent` what was sent. No side has web search, web fetch, or another
+tool that runs at the provider. Each agent's settings turn them off, and the
+meter refuses any request that offers one. Image tools are off as well,
+because the bytes of an image do not bound its cost. dsh does not ask the
+model for session titles. All sides have the same tools on `PATH`, but
+Socium's package puts its own Git and ripgrep first, and Codex puts its own
+ripgrep first. The other tools of the Docker image are not on `PATH`, but can
+be run by their full paths.
+
+### What it costs
+
+Before a call is sent, the meter reserves its cost at DeepSeek's peak prices,
+for one token for each byte sent, 10,000 more, and the model's maximum
+output. No field of a request changes the reservation. A request is rebuilt
+from a list of known fields, and refused if it has a repeated key, another
+field, an image, a file, or anything else that could add input of the
+provider's own. A call that could take the ledger above `--budget-usd`, which
+can be at most $10, is not sent. About $0.50 of the budget therefore stays
+unused for each call in flight at the end.
+
+This limit is as good as what it assumes about DeepSeek, which no test here
+can check:
+
+- It bills no more input than the bytes sent and 10,000 tokens, and no more
+  output than the documented maximum of 384,000 tokens. DeepSeek says that it
+  may raise the output cap of some requests, so the cap is not used as a
+  bound.
+- Its prices are those in `run_harnesses.py`, which were read on 2026-12-01.
+- It bills the usage that it reports.
+- It does not bill requests that it answers with status 400, 401, 402, 403,
+  404, 413, 422, or 429. Its documentation does not say so.
+
+A call whose reported cost is above its reservation stops everything, and its
+ledger is refused from then on. The limit covers only calls that went through
+this ledger, so use one ledger for all runs that share a budget, and set a
+limit on the provider's side as well. Anything that calls the provider with
+the same key in another way is not counted.
+
+`cost_usd` adds up what the meter charged. A call that reported its usage is
+charged for it at peak prices, so off-peak calls really cost half as much. A
+call that may have been billed but reported no usage is charged its
+reservation and counted in `unreported_calls`, even when it has no status.
+Such a call makes its run void, so no compared run has one. An agent's code
+can call the model through the meter too, and is charged like the agent.
+
+### When a run stops
+
+The rule is the same for every side.
+
+| What happened | The run | The evaluation |
+|---|---|---|
+| The agent ended, or reached its time limit or cost cap | counts, and is judged by what it left | goes on |
+| The provider failed: a lost or incomplete reply, or status 3xx, 408, 429, or 5xx, even if the agent recovered | void | stops after two blocks in a row |
+| The provider refused the account (401, 402, or 403) | void | stops |
+| The meter refused a request | void | stops |
+| The budget ran out, a call cost more than its reservation, or a tool ran at the provider | void | stops |
+| The runner failed or was interrupted | void | stops |
+
+A block is one repetition of one task by every side. If a run in it is void
+or was not finished, the whole block is left out for every side. Its runs are
+kept in `excluded` records with the reason, and `compare.py` counts them.
+When the evaluation stops, no new run or call starts, and running containers
+are ended. The meter does not retry. It takes a run's cost only once the
+run's last call has ended. Because a cap compares reported costs, it does not
+depend on what a side reserves. Other 4xx statuses count against the side
+that sent the request, so check `failed_calls`. A run whose own code sends
+the meter a request it refuses also becomes void.
+
+The first line of each file also holds the settings that all sides share, and
+hashes of `meter.py`, the other sources, the tools, and the Codex catalog. It
+holds the real path and hash of each binary, the store paths it needs as one
+hash, and the ID of the image. `compare.py` refuses files with different
+settings.
+
+The records have no tool errors, argument errors, or refused approvals,
+because the harnesses do not report them in the same way. `compare.py` shows
+argument errors as 0 for these files, which is not a measurement. `seconds`
+includes starting a container for each turn, which takes longer in Docker,
+and a slow provider can cause a timeout, so compare `model_seconds` instead.
 
 ## Checking the evaluation itself
 
@@ -131,6 +246,14 @@ and passes on the task's `solution/` without unintended changes. The tests
 run the real binary against `mock_provider.py`, a loopback model that writes
 the solution, does nothing, or adds a stray file, and confirm the pass,
 fail, scope, budget, cost cap, and comparison rules. CI runs them.
+
+The tests of real containers also try to steal a fake key, and judge every
+task's solution in its container. They need Docker and dsh's image, so they
+run only when it is named, and not in CI:
+
+```sh
+HARNESS_EVAL_IMAGE=IMAGE nix develop -c python3 -m unittest evals/test_harnesses.py
+```
 
 ## Tasks
 

@@ -9,7 +9,7 @@ nothing. Each task directory holds:
     repo/       copied into a fresh Git repository for each run
     dirty/      optional: written over repo/ after the commit, as uncommitted
                 changes the user already had
-    check.py    optional: a validator the agent never sees
+    check.py    optional: a validator kept out of the repository
     solution/   files a correct run would leave, for --self-check and --mock
     reply.txt   optional: a correct final reply, for checks that read it
 
