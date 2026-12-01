@@ -27,7 +27,9 @@ from containment import (  # noqa: E402
     MAX_OUTPUT_BYTES, NAME_PREFIX, WORK, Bubblewrap, ContainmentError, Docker, Mount, Tools, answer_fingerprints, run_check,
     run_contained, store_root, with_deadline,
 )
-from run_harnesses import Agent, Block, Evaluation, Setup, Side, run_task  # noqa: E402
+from run_harnesses import (  # noqa: E402
+    Agent, Block, Codex, Dsh, Evaluation, Setup, Side, Socium, run_task,
+)
 from test_meter import RESPONSES, MeterCase, Provider  # noqa: E402
 
 IMAGE = os.environ.get("HARNESS_EVAL_IMAGE")
@@ -80,6 +82,20 @@ class AgentTree(unittest.TestCase):
         self.assertEqual(len(changed), 2)
         self.assertEqual(changed[1], "locked")
         self.assertTrue(changed[0].startswith("d/d/"))
+
+    @unittest.skipIf(os.getuid() == 0, "root can enter every folder")
+    def test_a_folder_that_can_be_listed_but_not_entered_is_not_an_error(self):
+        locked = self.repo / "locked"
+        locked.mkdir(parents=True)
+        before = snapshot_tree(self.repo, runner.IGNORED)
+        (locked / "link").symlink_to("/etc/passwd")
+        (locked / "file").write_text("x")
+        (locked / "folder").mkdir()
+        locked.chmod(0o400)
+        self.addCleanup(locked.chmod, 0o755)
+        after = snapshot_tree(self.repo, runner.IGNORED)
+        self.assertEqual(changed_paths(before, after), ["locked/file", "locked/folder", "locked/link"])
+        self.assertEqual(set(after.values()), {"unreadable"})
 
     def test_the_repository_itself_must_not_be_a_link(self):
         elsewhere = self.tmp / "elsewhere"
@@ -475,6 +491,16 @@ class Runs(MeterCase):
                 result, _ = self.run_script(script, Provider(RESPONSES))
                 self.assertEqual((result["void"], result["check_passed"]), (None, False))
 
+    def test_an_agent_that_locks_its_folders_is_judged_and_gets_its_next_turn(self):
+        lock = "import os\nos.chmod('/work/home', 0)\nos.chmod('.', 0)\n"
+        task = {**runner.load_task("fix-chunk"), "turns": ["one", "two"]}
+        for kind in (Docker, Bubblewrap):
+            with self.subTest(kind.kind), unittest.mock.patch("run_harnesses.load_task", return_value=task):
+                self.ledger = self.tmp / f"ledger-{kind.kind}"
+                result, _ = self.run_script(self.CALL + self.SOLVE + lock, Provider(RESPONSES), kind)
+                self.assertEqual((result["void"], result["turns_sent"]), (None, 2))
+                self.assertTrue(result["passed"], result["check_output"])
+
     def test_a_check_that_does_not_start_is_an_error_and_not_a_failed_run(self):
         broken = type("Broken", (Docker,), {"argv": lambda self, *args: ["docker", "run", "--no-such-option"]})
         runner.prepare_repo("fix-chunk", self.tmp / "repo")
@@ -506,6 +532,33 @@ class Runs(MeterCase):
         setup = Setup(self.tools, Docker(IMAGE, self.tools), self.budget(5.0), "http://127.0.0.1:9", MARKER, "")
         with self.assertRaises(ContainmentError):
             run_task(side, "fix-chunk", setup)
+
+
+class Replies(unittest.TestCase):
+    def test_only_text_is_taken_from_what_an_agent_prints(self):
+        lines = "\n".join(json.dumps(value) for value in (
+            [], 5, {"type": "finished", "text": ["not", "text"]}, {"type": "final", "text": {"a": 1}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": 5}},
+            {"type": "item.completed", "item": "agent_message"})) + "\n{broken"
+        for agent in (Socium, Codex, Dsh):
+            with self.subTest(agent.__name__):
+                self.assertEqual(agent("program", "").reply(lines), "")
+
+    def test_the_last_message_is_the_reply(self):
+        self.assertEqual(Socium("", "").reply('{"type": "finished", "text": "a"}'), "a")
+        self.assertEqual(Codex("", "").reply("\n".join(json.dumps({
+            "type": "item.completed", "item": {"type": kind, "text": text}})
+            for kind, text in (("agent_message", "a"), ("agent_message", "b"), ("reasoning", "c")))), "b")
+        self.assertEqual(Dsh("", "").reply('noise\n{"type": "final", "text": "a"}'), "a")
+
+    def test_a_session_is_resumed_only_by_a_plain_name(self):
+        for session in (["a"], 5, "", "--patch", "a b", "a\0b", "x" * 200):
+            with self.subTest(session=session):
+                dsh = Dsh("dsh", "")
+                dsh.reply(json.dumps({"type": "session", "sessionId": session}))
+                self.assertNotIn("--session-id", dsh.command("prompt", False))
+        dsh.reply('{"type": "session", "sessionId": "0198c-Ab_3"}')
+        self.assertIn("0198c-Ab_3", dsh.command("prompt", False))
 
 
 class StopRule(unittest.TestCase):

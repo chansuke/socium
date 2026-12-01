@@ -294,7 +294,7 @@ def run_check(docker, tools, task_name, check, repo, reply):
                if path.name not in NOT_FOR_CHECKS]
     with tempfile.TemporaryDirectory(prefix="heval-reply-") as tmp:
         reply_file = Path(tmp) / "reply.txt"
-        reply_file.write_text(reply, errors="replace")
+        reply_file.write_text(reply, encoding="utf-8", errors="replace")
         done = run_contained(
             docker, [*mounts, Mount(reply_file, f"{EVAL}/reply.txt")],
             {"PATH": tools.path, "HOME": "/tmp", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
