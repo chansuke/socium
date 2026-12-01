@@ -464,6 +464,24 @@ class Runs(MeterCase):
         self.assertEqual((result["void"], result["stopped"]), (None, "timeout"))
         self.assertTrue(result["passed"], result["check_output"])
 
+    def test_nothing_runs_while_a_side_can_read_the_answers(self):
+        tree = next(Path("/nix/store").glob("*-source/evals/tasks/fix-chunk/check.py"), None)
+        if tree is None:
+            self.skipTest("no copy of the answers is in the Nix store")
+        models, out = self.tmp / "models.json", self.tmp / "out"
+        models.write_text("{}")
+        for side in ("socium", "codex"):
+            with self.subTest(side):
+                done = subprocess.run(
+                    [sys.executable, "-B", str(HERE / "run_harnesses.py"), f"{side}={tree}", "--image", IMAGE,
+                     "--codex-models", str(models), "--budget-usd", "1", "--ledger", str(self.ledger),
+                     "--out-dir", str(out), "--upstream", "http://127.0.0.1:9"],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(f"{side} could read the answers, so nothing was run", done.stderr)
+                self.assertIn("/evals/tasks", done.stderr)
+                self.assertFalse(self.ledger.exists() or out.exists())
+
     def test_a_container_that_does_not_start_is_an_error_and_not_a_failed_run(self):
         broken = type("Broken", (Docker,), {"argv": lambda self, *args: ["docker", "run", "--no-such-option"]})
         side = Side("scripted", Scripted, self.tools.python, self.tools.python, broken(IMAGE, self.tools),
