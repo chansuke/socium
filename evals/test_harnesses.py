@@ -631,19 +631,25 @@ class StopRule(unittest.TestCase):
     def test_no_queued_work_starts_after_a_worker_raises(self):
         for error, jobs in ((RuntimeError("broken"), 1), (RuntimeError("broken"), 2), (KeyboardInterrupt(), 1)):
             with self.subTest(error=error, jobs=jobs):
-                failed = threading.Event()
+                other = threading.Event()
 
                 def run_one(side, block):
                     if (side, block.task) == ("a", "task0"):
-                        failed.set()
+                        if jobs > 1:
+                            other.wait(5)
                         raise error
-                    failed.wait(5)
-                    time.sleep(0.05)
+                    # The other block's first run ends after everything was
+                    # stopped, so its other runs must not start either.
+                    other.set()
+                    for _ in range(500):
+                        if self.stops:
+                            break
+                        time.sleep(0.01)
 
                 self.evaluate(run_one, blocks=30, jobs=jobs)
                 self.assertTrue(self.halted.startswith("error"), self.halted)
                 self.assertEqual(self.stops, [self.halted])
-                self.assertLessEqual(len(self.started), jobs)
+                self.assertEqual(len(self.started), jobs)
                 self.assertEqual(self.results, {side: [] for side in self.SIDES})
 
     def test_the_runs_of_a_block_that_was_left_out_are_kept_for_the_record(self):
