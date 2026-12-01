@@ -167,7 +167,7 @@ be run by their full paths.
 
 Before a call is sent, the meter reserves its cost at DeepSeek's peak prices,
 for one token for each byte sent, 10,000 more, and the model's maximum
-output. No field of a request changes the reservation. A request is rebuilt
+output. Only the size of the request changes the reservation. It is rebuilt
 from a list of known fields, and refused if it has a repeated key, another
 field, an image, a file, or anything else that could add input of the
 provider's own. A call that could take the ledger above `--budget-usd`, which
@@ -196,8 +196,9 @@ the same key in another way is not counted.
 charged for it at peak prices, so off-peak calls really cost half as much. A
 call that may have been billed but reported no usage is charged its
 reservation and counted in `unreported_calls`, even when it has no status.
-Such a call makes its run void, so no compared run has one. An agent's code
-can call the model through the meter too, and is charged like the agent.
+Such a call makes its run void, so no compared run has one. A command that
+Codex or dsh runs can call the model through the meter, which charges it like
+the agent. Socium's own sandbox keeps its commands from doing so.
 
 ### When a run stops
 
