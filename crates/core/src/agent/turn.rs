@@ -4,7 +4,8 @@ use crate::activity::{
 use crate::agent::subagent::catalog::SubagentCatalog;
 use crate::agent::subagent::run_subagent;
 use crate::constants::{
-    AGENT_TOOL_NAME, MAX_CONCURRENT_SUBAGENTS, MAX_TOOL_ROUNDS, PLAN_TOOL_NAME,
+    AGENT_TOOL_NAME, MAX_CONCURRENT_SUBAGENTS, MAX_OUTPUT_LIMIT_CONTINUATIONS, MAX_TOOL_ROUNDS,
+    OUTPUT_LIMIT_CONTINUATION_PROMPT, OUTPUT_LIMIT_PLACEHOLDER, PLAN_TOOL_NAME,
 };
 use crate::conversation::ToolDefinition;
 use crate::conversation::{AgentMessageRequest, ContentBlock, Message};
@@ -122,6 +123,7 @@ where
     let mut notices = Vec::new();
     let mut estimate_scale = None;
     let mut interruptions = 0;
+    let mut continuations = 0;
     let clock = ctx.clock;
     for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
@@ -311,7 +313,27 @@ where
         }
         let assistant_blocks = response.message.content;
         let invalid_inputs = response.message.invalid_tool_inputs;
-        if response.message.stop_reason.as_deref() == Some("max_tokens") {
+        // Every provider fails a reply cut while it wrote a tool call, so a
+        // cut reply here holds only text and thinking.
+        let cut = response.message.stop_reason.as_deref() == Some("max_tokens");
+        let continue_cut = cut
+            && continuations < MAX_OUTPUT_LIMIT_CONTINUATIONS
+            && round_number < MAX_TOOL_ROUNDS
+            && !assistant_blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+        if continue_cut {
+            continuations += 1;
+            emit(
+                on_progress,
+                ActivityKind::Warning {
+                    message: format!(
+                        "The answer stopped at the output limit of {} tokens; asking the model to continue ({continuations} of {MAX_OUTPUT_LIMIT_CONTINUATIONS})",
+                        ctx.max_tokens
+                    ),
+                },
+            );
+        } else if cut {
             let notice = format!(
                 "The answer stopped at the output limit of {} tokens; raise MAX_TOKENS or the model's max_output_tokens, or ask it to continue.",
                 ctx.max_tokens
@@ -323,6 +345,8 @@ where
                 },
             );
             notices.push(notice);
+        } else {
+            continuations = 0;
         }
 
         let message_text = extract_text(&assistant_blocks);
@@ -355,7 +379,11 @@ where
             .into());
         }
         messages.push(Message::assistant_from(
-            assistant_blocks,
+            if continue_cut {
+                continued_reply(assistant_blocks)
+            } else {
+                assistant_blocks
+            },
             crate::conversation::Origin {
                 provider: ctx.provider.label(),
                 model: ctx.model.to_string(),
@@ -367,6 +395,19 @@ where
             messages,
             serde_json::json!({"type":"assistant_intent","round":round+1,"attempt":1}),
         )?;
+        if continue_cut {
+            messages.push(Message::user_blocks(vec![ContentBlock::Text {
+                text: OUTPUT_LIMIT_CONTINUATION_PROMPT.into(),
+            }]));
+            checkpoint(
+                messages,
+                serde_json::json!({"type":"output_limit_continued","round":round+1}),
+            )?;
+            if ctx.control.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            continue;
+        }
         if !supports_tools || calls.is_empty() {
             finished = true;
             break;
@@ -958,6 +999,27 @@ pub(crate) fn repair_incomplete_tools(messages: &mut Vec<Message>) -> bool {
     repaired
 }
 
+/// A reply cut at the output limit as the history keeps it before asking
+/// the model to continue. Empty text and thinking cut before its signature
+/// go, since no wire can send them back. A reply left with no text gets a
+/// placeholder, so a wire that leaves thinking out still sends a message.
+fn continued_reply(mut blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    blocks.retain(|block| match block {
+        ContentBlock::Text { text } => !text.is_empty(),
+        ContentBlock::Thinking { signature, .. } => !signature.is_empty(),
+        _ => true,
+    });
+    if !blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Text { .. }))
+    {
+        blocks.push(ContentBlock::Text {
+            text: OUTPUT_LIMIT_PLACEHOLDER.into(),
+        });
+    }
+    blocks
+}
+
 pub(crate) fn extract_text(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
@@ -1071,6 +1133,26 @@ mod tests {
         let text = extract_text(&blocks);
 
         assert_eq!(text, "first\nsecond");
+    }
+
+    #[test]
+    fn a_cut_reply_keeps_only_blocks_a_wire_can_send_back() {
+        let thinking = |signature: &str| ContentBlock::Thinking {
+            thinking: "t".into(),
+            signature: signature.into(),
+        };
+        let text = |text: &str| ContentBlock::Text { text: text.into() };
+        let placeholder = text(OUTPUT_LIMIT_PLACEHOLDER);
+        // Thinking cut before its signature, and an empty text block.
+        assert_eq!(
+            continued_reply(vec![thinking("sig"), thinking(""), text("")]),
+            [thinking("sig"), placeholder.clone()]
+        );
+        assert_eq!(continued_reply(Vec::new()), [placeholder]);
+        assert_eq!(
+            continued_reply(vec![thinking("sig"), text("partial")]),
+            [thinking("sig"), text("partial")]
+        );
     }
 
     mod properties {
