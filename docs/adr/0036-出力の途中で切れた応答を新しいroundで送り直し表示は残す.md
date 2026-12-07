@@ -6,6 +6,8 @@ date: 2026-11-30
 links:
 - target: 16
   kind: amends
+- target: 38
+  kind: relates-to
 ---
 
 # 出力の途中で切れた応答を新しいroundで送り直し表示は残す

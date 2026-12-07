@@ -189,6 +189,11 @@ pub(crate) fn transcript_entries(messages: &[Message], events: &[Value]) -> Vec<
             MessageContent::Blocks(blocks) => {
                 for block in blocks {
                     match block {
+                        // The turn wrote these when a reply was cut at the
+                        // output limit; the live view never showed them.
+                        ContentBlock::Text { text: body }
+                            if body == crate::constants::OUTPUT_LIMIT_CONTINUATION_PROMPT
+                                || body == crate::constants::OUTPUT_LIMIT_PLACEHOLDER => {}
                         ContentBlock::Text { text: body } => {
                             if !text.is_empty() {
                                 text.push('\n');

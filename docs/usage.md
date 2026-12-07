@@ -175,7 +175,10 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
   rounds, so an answer that breaks off in the last round ends the turn. An
   answer that was complete before the connection broke off is kept. A long
   answer is never cut off while data keeps arriving. An answer that stops at
-  the output limit is kept with a notice.
+  the output limit without a tool call is kept, and Socium asks the model to
+  continue, up to three times in a row. Each time uses one of the turn's
+  rounds. After the third time, the turn ends with a notice. An answer cut
+  while it wrote a tool call fails the turn.
 
 See the [reliability and recovery guide](daily-reliability.md) for storage
 limits, editing guarantees, migration, and recovery procedures.

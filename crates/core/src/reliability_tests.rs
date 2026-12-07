@@ -1366,24 +1366,124 @@ async fn a_call_with_unparsable_arguments_is_reported_and_never_runs() {
     assert!(second.contains("were not valid JSON"), "{second}");
 }
 
+/// A reply cut at the output limit with these blocks and no tool call.
+fn cut_reply(content: Vec<ContentBlock>) -> ProviderResponse {
+    ProviderResponse {
+        message: AgentMessageResponse {
+            content,
+            stop_reason: Some("max_tokens".into()),
+            ..Default::default()
+        },
+        streamed_text: false,
+        usage: None,
+    }
+}
+
 #[tokio::test]
-async fn a_reply_cut_at_the_output_limit_ends_the_turn_with_a_notice() {
+async fn a_reply_cut_at_the_output_limit_is_continued_until_the_model_finishes() {
     let root = tempfile::tempdir().unwrap();
-    let mut cut = text_provider_response("partial answer", None);
-    cut.message.stop_reason = Some("max_tokens".into());
-    let mut agent = AgentService::with_provider(
-        root.path().into(),
-        Box::new(ScriptedProvider::new(vec![Ok(cut)])),
-        "test".into(),
+    std::fs::write(root.path().join("notes.txt"), "notes").unwrap();
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(cut_reply(vec![ContentBlock::Text {
+                text: "partial plan".into(),
+            }])),
+            // Only thinking: no text and no call.
+            Ok(cut_reply(vec![ContentBlock::Thinking {
+                thinking: "still pondering".into(),
+                signature: "sig".into(),
+            }])),
+            Ok(response(&[("read_file", json!({"path": "notes.txt"}))])),
+            Ok(text_provider_response("done", None)),
+        ],
         1000,
-        crate::test_support::http_client(),
     );
+    let mut warnings = Vec::new();
+    let reply = agent
+        .submit_with_progress("solve".into(), |event| {
+            if let AgentProgress::Activity(ActivityEvent {
+                kind: ActivityKind::Warning { message },
+                ..
+            }) = event
+            {
+                warnings.push(message);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "partial plan\ndone");
+    assert!(reply.notices.is_empty(), "{:?}", reply.notices);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings.iter().all(|w| w.contains("output limit")),
+        "{warnings:?}"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let continuation = json!({"role": "user", "content": [
+        {"type": "text", "text": crate::constants::OUTPUT_LIMIT_CONTINUATION_PROMPT}
+    ]});
+    let second = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        second[1..],
+        [
+            json!({"role": "assistant", "content": [{"type": "text", "text": "partial plan"}]}),
+            continuation.clone(),
+        ]
+    );
+    // The thinking-only reply goes back with text, so no wire is left with
+    // an empty assistant message once it drops the thinking.
+    let third = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(
+        third[3..],
+        [
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "still pondering", "signature": "sig"},
+                {"type": "text", "text": crate::constants::OUTPUT_LIMIT_PLACEHOLDER},
+            ]}),
+            continuation,
+        ]
+    );
+    let fourth = requests[3]["messages"].to_string();
+    assert!(fourth.contains("\"tool_result\""), "{fourth}");
+    // After a restart the conversation shows what the live view showed.
+    let shown = crate::transcript::transcript_entries(&agent.messages, &[])
+        .into_iter()
+        .map(|entry| entry.text)
+        .collect::<Vec<_>>();
+    assert!(
+        shown.iter().all(|text| {
+            !text.contains(crate::constants::OUTPUT_LIMIT_CONTINUATION_PROMPT)
+                && !text.contains(crate::constants::OUTPUT_LIMIT_PLACEHOLDER)
+        }),
+        "{shown:?}"
+    );
+    assert_eq!(shown[..2], ["solve", "partial plan"], "{shown:?}");
+}
+
+#[tokio::test]
+async fn continuing_after_the_output_limit_stops_after_three_attempts() {
+    let root = tempfile::tempdir().unwrap();
+    let cuts = (0..=crate::constants::MAX_OUTPUT_LIMIT_CONTINUATIONS + 1)
+        .map(|i| {
+            Ok(cut_reply(vec![ContentBlock::Text {
+                text: format!("part {i}"),
+            }]))
+        })
+        .collect();
+    let (mut agent, requests) = scripted_agent(root.path(), cuts, 1000);
     let reply = agent.submit("long".into()).await.unwrap();
-    assert_eq!(reply.text, "partial answer");
+    assert_eq!(reply.text, "part 0\npart 1\npart 2\npart 3");
+    assert_eq!(reply.notices.len(), 1, "{:?}", reply.notices);
     assert!(
         reply.notices[0].contains("output limit"),
         "{:?}",
         reply.notices
+    );
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        crate::constants::MAX_OUTPUT_LIMIT_CONTINUATIONS + 1
     );
 }
 

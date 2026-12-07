@@ -16,6 +16,15 @@ pub const MAX_EDIT_DIFF_LINES: usize = 80;
 /// the work: a turn that reaches it fails, so it is far above what long
 /// tasks need.
 pub const MAX_TOOL_ROUNDS: usize = 200;
+/// Replies in a row cut at the output limit with no tool call that the
+/// turn asks the model to continue. Each one may cost a full output
+/// limit, so the bound matches the re-asks after a broken reply.
+pub const MAX_OUTPUT_LIMIT_CONTINUATIONS: usize = 3;
+/// Sent as the user after a reply cut at the output limit.
+pub const OUTPUT_LIMIT_CONTINUATION_PROMPT: &str = "Your reply stopped at the output token limit. Continue from where it stopped without repeating it; to write a long file, call a tool in smaller pieces.";
+/// The text of a cut reply that had none of its own, so no wire is sent an
+/// empty assistant message once it leaves thinking out.
+pub const OUTPUT_LIMIT_PLACEHOLDER: &str = "(stopped at the output limit)";
 pub const MAX_LIST_ENTRIES: usize = 1000;
 pub const DEFAULT_SEARCH_RESULTS: usize = 50;
 pub const MAX_SEARCH_RESULTS: usize = 200;
