@@ -551,6 +551,21 @@ class Replies(unittest.TestCase):
             for kind, text in (("agent_message", "a"), ("agent_message", "b"), ("reasoning", "c")))), "b")
         self.assertEqual(Dsh("", "").reply('noise\n{"type": "final", "text": "a"}'), "a")
 
+    def test_socium_warnings_and_notices_are_kept_once_even_when_the_turn_fails(self):
+        cut = "The answer stopped at the output limit"
+        lines = "\n".join(json.dumps(r) for r in (
+            {"type": "activity", "event": {"type": "warning", "message": "asking the model to continue"}},
+            {"type": "activity", "event": {"type": "round_started", "model": "flash"}},
+            {"type": "activity", "event": {"type": "warning", "message": cut}},
+            {"type": "finished", "ok": True, "text": "a", "notices": [cut, 5]},
+        ))
+        self.assertEqual(Socium("", "").notices(lines), ["asking the model to continue", cut])
+        failed = json.dumps({"type": "activity", "event": {"type": "warning", "message": "w"}}) \
+            + "\n" + json.dumps({"type": "finished", "ok": False, "error": "e"})
+        self.assertEqual(Socium("", "").notices(failed), ["w"])
+        self.assertEqual(Codex("", "").notices(lines), [])
+        self.assertIn("stream-json", Socium("socium", "").command("p", True))
+
     def test_a_session_is_resumed_only_by_a_plain_name(self):
         for session in (["a"], 5, "", "--patch", "a b", "a\0b", "x" * 200):
             with self.subTest(session=session):

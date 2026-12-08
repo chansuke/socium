@@ -166,6 +166,11 @@ class Agent:
     def env(self):
         return {}
 
+    def notices(self, stdout):
+        """What the agent reported beside its reply, such as an answer cut at
+        the output limit, when its output carries that apart from stderr."""
+        return []
+
 
 class Socium(Agent):
     def settings(self):
@@ -186,10 +191,22 @@ class Socium(Agent):
                 "EVAL_API_KEY": FAKE_KEY}
 
     def command(self, prompt, first):
-        return [self.program, *([] if first else ["-c"]), "-p", prompt, "--output-format", "json"]
+        return [self.program, *([] if first else ["-c"]), "-p", prompt, "--output-format", "stream-json"]
 
     def reply(self, stdout):
         return next((text_of(r) for r in json_lines(stdout) if r.get("type") == "finished"), "")
+
+    def notices(self, stdout):
+        # Warnings arrive as activity even when the turn fails, such as one
+        # that asked the model to continue a reply cut at the output limit.
+        found = []
+        for record in json_lines(stdout):
+            event = record.get("event")
+            if record.get("type") == "activity" and isinstance(event, dict) and event.get("type") == "warning":
+                found.append(event.get("message"))
+            elif record.get("type") == "finished" and isinstance(record.get("notices"), list):
+                found.extend(record["notices"])
+        return list(dict.fromkeys(n for n in found if isinstance(n, str)))
 
 
 class Codex(Agent):
@@ -347,13 +364,14 @@ def run_task(side, task_name, setup):
                       workdir / "meter" / "meter.sock")
         started = time.monotonic()
         deadline = started + task.get("timeout", DEFAULT_TIMEOUT)
-        statuses, reply, stderr = [], "", ""
+        statuses, reply, stderr, notices = [], "", "", []
         try:
             for index, prompt in enumerate(task["turns"]):
                 done = run_agent(side, agent, setup, workdir, meter, prompt, index == 0,
                                  max(1.0, deadline - time.monotonic()))
                 statuses.append(done.status)
                 reply = agent.reply(done.stdout)
+                notices += agent.notices(done.stdout)
                 stderr += done.stderr
                 if done.timed_out:
                     meter.stop("timeout")
@@ -377,7 +395,7 @@ def run_task(side, task_name, setup):
         "sent": unique({"wire": c["wire"], **c["sent"]} for c in calls),
         "offered_tools": unique(c["tools"] for c in calls),
         "failed_calls": sorted({str(c["status"] or c.get("error")) for c in calls if c["status"] != 200}),
-        "reply_tail": reply[-500:], "stderr": stderr[-1000:],
+        "reply_tail": reply[-500:], "stderr": stderr[-1000:], "notices": notices[-20:],
     }
 
 
