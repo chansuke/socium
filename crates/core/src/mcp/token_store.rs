@@ -457,7 +457,9 @@ pub(crate) mod tests {
         assert!(!home.path().join("missing").exists());
 
         let real = TokenStore::at(home.path().join("real/mcp-auth"));
-        real.save("github", &token(url)).unwrap();
+        // token() reads the clock, so compare with the token that was saved.
+        let saved = token(url);
+        real.save("github", &saved).unwrap();
         let linked = home.path().join("linked");
         fs::create_dir(&linked).unwrap();
         symlink(real.dir(), linked.join("mcp-auth")).unwrap();
@@ -483,7 +485,7 @@ pub(crate) mod tests {
         assert!(real.remove("github").is_err());
         assert!(real.path("github").exists());
         fs::set_permissions(real.dir(), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(real.load("github", url).unwrap(), Some(token(url)));
+        assert_eq!(real.load("github", url).unwrap(), Some(saved));
     }
 
     #[cfg(unix)]
@@ -530,13 +532,14 @@ pub(crate) mod tests {
         let url = "https://mcp.example/mcp";
         assert_eq!(store.load("github", url).unwrap(), None);
 
-        store.save("github", &token(url)).unwrap();
+        let saved = token(url);
+        store.save("github", &saved).unwrap();
 
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(store.dir()), 0o700);
         assert_eq!(mode(store.dir().parent().unwrap()), 0o700);
         assert_eq!(mode(&store.path("github")), 0o600);
-        assert_eq!(store.load("github", url).unwrap(), Some(token(url)));
+        assert_eq!(store.load("github", url).unwrap(), Some(saved));
         assert_eq!(
             store.load("github", "https://other.example/mcp").unwrap(),
             None
