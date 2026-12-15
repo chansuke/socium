@@ -121,6 +121,11 @@ const OAUTH_ONLY: &[&str] = &["github-copilot"];
 /// none (https://opencode.ai/docs/go, read on 2026-11-26).
 const SESSION_HEADERS: &[(&str, &str)] = &[("opencode-go", "x-opencode-session")];
 
+/// Providers whose free models may be used only from their own client.
+/// OpenCode says "Free-tier chat models require OpenCode"
+/// (https://opencode.ai/docs/zen, read on 2026-12-15).
+const FREE_TIER_OWN_CLIENT: &[&str] = &["opencode", "opencode-go"];
+
 /// The features socium's built-in Claude models have.
 const CLAUDE_FEATURES: &[&str] = &[
     "adaptive_thinking",
@@ -305,6 +310,12 @@ pub fn import(
         let alias = format!("{provider_id}/{}", model.id);
         if mapped.iter().any(|item: &Mapped| item.alias == alias) {
             skipped.push(format!("{alias}: listed twice"));
+            continue;
+        }
+        if FREE_TIER_OWN_CLIENT.contains(&provider_id) && is_free(&model) {
+            skipped.push(format!(
+                "{alias}: free-tier models may be used only from OpenCode"
+            ));
             continue;
         }
         match map_model(&provider, &model) {
@@ -536,6 +547,14 @@ fn write_model(text: &mut String, item: &Mapped, provider: &str) {
     }
 }
 
+/// The catalog prices both input and output at zero.
+fn is_free(model: &CatalogModel) -> bool {
+    model
+        .cost
+        .as_ref()
+        .is_some_and(|cost| cost.input == Some(0.0) && cost.output == Some(0.0))
+}
+
 fn price(value: Option<f64>) -> Option<f64> {
     value.filter(|value| value.is_finite() && *value >= 0.0)
 }
@@ -709,7 +728,6 @@ mod tests {
             "[providers.opencode-google]\nwire = \"google\"\nbase_url = \"https://opencode.ai/inference/google/v1beta\"\n"
         ));
         for (alias, provider) in [
-            ("opencode/big-pickle", "opencode"),
             // @ai-sdk/mistral at the provider's own URL speaks the same wire.
             ("opencode/mistral-large-4", "opencode"),
             ("opencode/claude-haiku-5-5", "opencode-anthropic"),
@@ -726,8 +744,14 @@ mod tests {
             model_block(&opencode.toml, "opencode/claude-haiku-5-5")
                 .contains("features = [\"effort\"]\n")
         );
-        assert_eq!(opencode.models, 5);
-        assert_eq!(opencode.skipped, ["opencode/kimi-k2: deprecated"]);
+        assert_eq!(opencode.models, 4);
+        assert_eq!(
+            opencode.skipped,
+            [
+                "opencode/big-pickle: free-tier models may be used only from OpenCode",
+                "opencode/kimi-k2: deprecated",
+            ]
+        );
     }
 
     #[test]
@@ -818,7 +842,7 @@ mod tests {
         let summary = summarize(&catalog);
         assert_eq!(summary.len(), 9);
         let line = |id: &str| summary.iter().find(|line| line.id == id).unwrap();
-        assert_eq!(line("opencode").importable, Ok(5));
+        assert_eq!(line("opencode").importable, Ok(4));
         assert_eq!(line("opencode").catalog_models, 6);
         assert_eq!(line("opencode-go").importable, Ok(4));
         assert_eq!(line("opencode-go").catalog_models, 5);
@@ -844,6 +868,39 @@ mod tests {
         ] {
             assert!(registry.find(alias).is_some(), "{alias}");
         }
+    }
+
+    #[test]
+    fn free_opencode_models_are_skipped_and_free_models_elsewhere_are_kept() {
+        let provider = |id: &str| {
+            format!(
+                r#""{id}": {{"npm": "@ai-sdk/openai-compatible", "api": "https://example.test/v1",
+                "env": ["KEY"], "models": {{
+                "free": {{"id": "free", "cost": {{"input": 0, "output": 0}}}},
+                "paid": {{"id": "paid", "cost": {{"input": 0.1, "output": 0.5}}}},
+                "unpriced": {{"id": "unpriced"}}}}}}"#
+            )
+        };
+        let catalog = parse_catalog(&format!(
+            "{{{}, {}, {}}}",
+            provider("opencode"),
+            provider("opencode-go"),
+            provider("ollama-cloud")
+        ))
+        .unwrap();
+        for id in ["opencode", "opencode-go"] {
+            let import = import(&catalog, id, CATALOG_URL, "2026-12-15").unwrap();
+            assert_eq!(import.models, 2, "{id}");
+            assert_eq!(
+                import.skipped,
+                [format!(
+                    "{id}/free: free-tier models may be used only from OpenCode"
+                )]
+            );
+        }
+        let other = import(&catalog, "ollama-cloud", CATALOG_URL, "2026-12-15").unwrap();
+        assert_eq!(other.models, 3);
+        assert!(other.skipped.is_empty());
     }
 
     #[test]
