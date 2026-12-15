@@ -200,7 +200,9 @@ Aliases look like `opencode/claude-haiku-5-5`. A provider whose models use
 several API formats, such as OpenCode Zen, becomes one provider per wire
 (`opencode`, `opencode-anthropic`, `opencode-openai-responses`, and so on),
 all with the same key. OpenCode Go (`opencode-go`) imports the same way and
-also gets `session_header`. Deprecated models, models that do not answer in text,
+also gets `session_header`. The free models of both are skipped, because
+OpenCode lets free-tier models be used only from OpenCode
+([Zen docs](https://opencode.ai/docs/zen)). Deprecated models, models that do not answer in text,
 and providers that need OAuth, cloud credentials, or an unsupported SDK are
 skipped, and the command says why.
 
