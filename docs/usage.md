@@ -132,7 +132,8 @@ asked. You can add your own types; see
   by passing its ID as `resume`. `/agents` lists this session's subagents and
   `/agents <id>` shows one's conversation. The newest 100 of each session are
   kept, and deleting a session deletes them.
-- When a subagent's history no longer fits its model's window, it is
+- When a subagent's history reaches its model's `compact_at_tokens` or no
+  longer fits the window, it is
   summarized as the conversation is (by its model's `compact_model`), shown in
   the Activity pane, and the subagent goes on and still reports; a resumed
   subagent is summarized first when it needs to be. A follow-up the subagent
@@ -175,6 +176,10 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
   characters each, so a turn whose own request is summarized still has it.
   What you add while a turn runs is summarized like a request, but not kept
   word for word.
+- Automatic compaction runs when the history reaches the
+  [`compact_at_tokens`](configuration.md#models) of its model, before a turn or
+  between its rounds. In the middle of a turn it waits until it can summarize
+  about 20,000 tokens, so a low threshold does not compact in every round.
 - One tool result holds at most 100,000 characters; when the results of a round
   would overflow the window, they are cut to fit, and if that is not enough the
   history is compacted and the turn goes on. A full window stops the turn when

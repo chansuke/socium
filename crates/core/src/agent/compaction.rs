@@ -29,6 +29,28 @@ pub(crate) fn compaction_threshold_tokens(
     compact_at.unwrap_or(DEFAULT_COMPACT_AT_TOKENS).min(ratio)
 }
 
+/// Whether compacting `messages` would summarize at least as much as it may
+/// keep verbatim. A prompt can stay above the threshold after a compaction,
+/// as when the newest results alone are larger; compacting again would then
+/// cost a summary every round and free next to nothing.
+pub(crate) fn frees_more_than_it_keeps(
+    messages: &[Message],
+    model: &str,
+    estimate_scale: f32,
+) -> bool {
+    let boundary = retention_boundary_by_tokens(
+        messages,
+        model,
+        COMPACTION_RETAIN_RECENT_MESSAGES,
+        COMPACTION_RETAIN_RECENT_TOKENS,
+    );
+    let summarized = messages[..boundary]
+        .iter()
+        .map(|message| crate::agent::context::estimate_message_tokens(model, message))
+        .fold(0, u32::saturating_add);
+    summarized as f32 * estimate_scale >= COMPACTION_RETAIN_RECENT_TOKENS as f32
+}
+
 /// Like [`retention_boundary`], but keeps at most `retain_messages` of the
 /// newest messages and only as many as fit in about `retain_tokens`, so a
 /// few huge tool results cannot make compaction a no-op. At least the last

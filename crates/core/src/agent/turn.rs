@@ -40,6 +40,10 @@ pub(crate) struct TurnContext<'a> {
     /// The provider and model ID that summarize a subagent's history when
     /// it no longer fits.
     pub(crate) compaction: (&'a dyn Provider, &'a str),
+    /// The model's `compact_at_tokens`.
+    pub(crate) compact_at_tokens: Option<u32>,
+    /// `COMPACTION_TOKEN_THRESHOLD`, which replaces every model's.
+    pub(crate) compaction_threshold_override: Option<u32>,
     /// Rounds an earlier call already made for the same run, as when a
     /// subagent goes on after its history was summarized: numbering
     /// continues from them and `MAX_TOOL_ROUNDS` counts them.
@@ -131,6 +135,7 @@ where
     let mut interruptions = 0;
     let mut continuations = 0;
     let clock = ctx.clock;
+    let first_request_messages = messages.len();
     for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
         let emit = |on_progress: &mut F, kind: ActivityKind| {
@@ -167,6 +172,29 @@ where
             return Err(AgentError::ContextFull {
                 message: format!(
                     "The context window filled during the tool loop (about {estimate} of {limit} tokens)"
+                ),
+                rounds_done: round,
+                estimate_scale: budget.estimate_scale,
+            });
+        }
+        // A long turn in a large window would otherwise resend all of it
+        // every round. The caller compacted before the first request, and
+        // cut results are shown to the model before they are summarized.
+        let threshold = ctx.compaction_threshold_override.unwrap_or_else(|| {
+            crate::agent::compaction::compaction_threshold_tokens(limit, ctx.compact_at_tokens)
+        });
+        if estimate >= threshold
+            && !output_cut
+            && messages.len() > first_request_messages
+            && crate::agent::compaction::frees_more_than_it_keeps(
+                messages,
+                ctx.model,
+                budget.estimate_scale,
+            )
+        {
+            return Err(AgentError::ContextFull {
+                message: format!(
+                    "The history reached the compaction threshold (about {estimate} of {threshold} tokens)"
                 ),
                 rounds_done: round,
                 estimate_scale: budget.estimate_scale,
@@ -1107,6 +1135,8 @@ mod tests {
             max_tokens: 100,
             estimate_scale: 1.0,
             compaction: (&provider, "m"),
+            compact_at_tokens: None,
+            compaction_threshold_override: None,
             rounds_done: 0,
             tools: &tools,
             subagents: &subagents,

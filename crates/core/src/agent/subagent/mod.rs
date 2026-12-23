@@ -113,6 +113,7 @@ pub(crate) fn run_subagent<'a>(
                     max_tokens: model.max_tokens,
                     estimate_scale: 1.0,
                     compaction: (summarizer.provider.as_ref(), &summarizer.config.id),
+                    compact_at_tokens: model.config.compact_at_tokens,
                     tools: &model_tools,
                     ..*ctx
                 }
@@ -284,13 +285,15 @@ pub(crate) fn run_subagent<'a>(
 
 /// Runs the subagent's tool loop on what of `record` fits its window,
 /// saving the record at every checkpoint. A history that does not fit is
-/// summarized first, and a loop whose window fills goes on from the
-/// summary, as the main agent's does.
+/// summarized first, and a loop whose history reaches the compaction
+/// threshold or fills the window goes on from the summary, as the main
+/// agent's does.
 async fn run_in_window(
     ctx: &TurnContext<'_>,
     record: &mut SubagentRecord,
     on_progress: &mut (impl FnMut(AgentProgress) + Send),
 ) -> Result<(), AgentError> {
+    let mut compact = false;
     let mut segment = TurnContext {
         rounds_done: 0,
         ..*ctx
@@ -307,7 +310,7 @@ async fn run_in_window(
             budget,
             ctx.tools,
         );
-        if history > budget.input_budget_tokens() {
+        if compact || history > budget.input_budget_tokens() {
             compact_record(ctx, record, on_progress).await?;
         }
         let prepared = prepare_context_messages(
@@ -352,6 +355,7 @@ async fn run_in_window(
             }) if record.messages.len() > raw_len => {
                 segment.rounds_done = rounds_done;
                 segment.estimate_scale = estimate_scale;
+                compact = true;
             }
             result => return result.map(drop),
         }
