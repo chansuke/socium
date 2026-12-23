@@ -3,6 +3,7 @@ use crate::activity::{
 };
 use crate::agent::subagent::catalog::SubagentCatalog;
 use crate::agent::subagent::run_subagent;
+use crate::agent::verify::TurnVerificationTracker;
 use crate::constants::{
     AGENT_TOOL_NAME, MAX_CONCURRENT_SUBAGENTS, MAX_OUTPUT_LIMIT_CONTINUATIONS, MAX_TOOL_ROUNDS,
     OUTPUT_LIMIT_CONTINUATION_PROMPT, OUTPUT_LIMIT_PLACEHOLDER, PLAN_TOOL_NAME,
@@ -108,11 +109,13 @@ pub(super) fn retry_delay(err: &ProviderError, attempt: u32) -> std::time::Durat
 /// gets `None` and is never offered `update_plan`. `TurnContext` stays
 /// plan-free, so a child context built from it cannot reach the plan. The
 /// main agent's turn alone, the one with a plan ledger, takes what the
-/// user types while it runs (`TaskControl::steer`).
+/// user types while it runs (`TaskControl::steer`). `verifier` is the
+/// caller's, so it still knows the turn's edits after a compaction.
 pub(crate) async fn run_agent_turn<F>(
     ctx: &TurnContext<'_>,
     messages: &mut Vec<Message>,
     mut plan: Option<&mut PlanLedger>,
+    verifier: &mut TurnVerificationTracker,
     on_progress: &mut F,
     checkpoint: &mut (impl FnMut(&[Message], serde_json::Value) -> std::io::Result<()> + Send),
 ) -> Result<TurnOutcome, AgentError>
@@ -127,7 +130,6 @@ where
     let mut estimate_scale = None;
     let mut interruptions = 0;
     let mut continuations = 0;
-    let mut verifier = crate::agent::verify::TurnVerificationTracker::new();
     let clock = ctx.clock;
     for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
@@ -442,6 +444,9 @@ where
                 );
                 continue;
             }
+            if ctx.verify_before_stop && plan.is_some() {
+                notices.extend(verifier.unverified_notice());
+            }
             finished = true;
             break;
         }
@@ -640,6 +645,10 @@ where
             let offered = ctx.tools.iter().any(|tool| tool.name() == name);
             let invalid = invalid_inputs.iter().find(|(invalid, _)| *invalid == id);
             let mut plan_view = None;
+            // Only the main agent's turn, the one with a plan, is checked
+            // before it stops.
+            let mut command_run = (name == "run_command" && plan.is_some())
+                .then(|| crate::agent::verify::CommandRun::new(&input));
             let result = if ctx.control.is_cancelled() {
                 ContentBlock::ToolResult {
                     tool_use_id: id,
@@ -745,7 +754,11 @@ where
                         checkpoint(
                             messages,
                             serde_json::json!({"type":"tool_started","round":round+1,"attempt":1,"tool_call_id":id,"tool":name,"authorization":authorization}),
-                        )
+                        )?;
+                        if let Some(run) = &mut command_run {
+                            run.start(ctx.workspace_root);
+                        }
+                        Ok(())
                     },
                 )
                 .await
@@ -757,7 +770,10 @@ where
                     ..
                 }
             );
-            verifier.observe_tool_call(round_number, &tool_name, &input, failed, ctx.subagents);
+            match command_run {
+                Some(run) => verifier.observe_command(run, ctx.workspace_root, failed),
+                None => verifier.observe_tool_call(&tool_name, &input, failed, ctx.subagents),
+            }
             if let ContentBlock::ToolResult { content, .. } = &result {
                 on_progress(AgentProgress::ToolCallRecorded(
                     crate::transcript::tool_entry(

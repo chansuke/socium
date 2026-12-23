@@ -1789,6 +1789,7 @@ impl AgentService {
         };
         let client = self.client.get()?;
         let mut rounds_done = 0;
+        let mut verifier = crate::agent::verify::TurnVerificationTracker::new();
         // What the model said before its history was last summarized.
         let mut earlier_text = Vec::new();
         let result = loop {
@@ -1871,6 +1872,7 @@ impl AgentService {
                 &turn_context,
                 &mut context_messages,
                 Some(&mut plan),
+                &mut verifier,
                 &mut on_progress,
                 &mut checkpoint,
             )

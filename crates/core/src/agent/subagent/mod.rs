@@ -17,6 +17,7 @@ use crate::agent::context::{
 use crate::agent::subagent::record::{SubagentRecord, SubagentStatus};
 use crate::agent::turn::repair_incomplete_tools;
 use crate::agent::turn::{TurnContext, extract_text, run_agent_turn};
+use crate::agent::verify::TurnVerificationTracker;
 use crate::constants::{
     AGENT_TOOL_NAME, MAX_SUBAGENT_REPORT_CHARACTERS, MAX_TOOL_ROUNDS, SUBAGENT_FRAMING,
 };
@@ -294,6 +295,8 @@ async fn run_in_window(
         rounds_done: 0,
         ..*ctx
     };
+    // Nothing reads it: only the main agent is checked before it stops.
+    let mut verifier = TurnVerificationTracker::new();
     loop {
         let budget = resolve_context_budget(ctx.context_window, ctx.max_tokens)
             .with_scale(segment.estimate_scale);
@@ -331,7 +334,16 @@ async fn run_in_window(
             }
             saved
         };
-        match run_agent_turn(&segment, &mut context, None, on_progress, &mut checkpoint).await {
+        let result = run_agent_turn(
+            &segment,
+            &mut context,
+            None,
+            &mut verifier,
+            on_progress,
+            &mut checkpoint,
+        )
+        .await;
+        match result {
             // A loop that got no answer would fill the window again.
             Err(AgentError::ContextFull {
                 rounds_done,

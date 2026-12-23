@@ -1,14 +1,25 @@
 //! Pre-stop verification gate: when the main agent edits workspace code or
 //! files in a repository with code or tests and tries to finish the turn
-//! without a passing `run_command` after the last edit, nudges it once to
-//! run verification first.
+//! without a passing check after the last edit, nudges it once to run one
+//! first, and tells the user when the turn still ends without one. Which
+//! commands are checks is decided in `command`; edits that commands make
+//! are found in `changes`.
+
+mod changes;
+mod command;
 
 use crate::agent::subagent::catalog::SubagentCatalog;
 use crate::constants::{AGENT_TOOL_NAME, TEXT_EDITOR_TOOL_NAME};
 use crate::instructions::touched_paths;
 use crate::plan::{PlanLedger, TaskStatus};
+use changes::CodeSnapshot;
+use command::{CommandKind, command_kind};
 use serde_json::Value;
 use std::path::Path;
+
+/// Ends a turn whose last code change no check covers.
+const UNVERIFIED_NOTICE: &str =
+    "Code was changed in this turn, but no check passed after the last change.";
 
 pub(crate) const MAX_VERIFY_REJECTIONS: usize = 1;
 
@@ -50,13 +61,51 @@ pub(crate) struct VerificationRejection {
     pub(crate) prompt: String,
 }
 
+/// One `run_command` call, from before it runs until its result.
+pub(crate) struct CommandRun {
+    kind: CommandKind,
+    started: bool,
+    before: Option<CodeSnapshot>,
+}
+
+impl CommandRun {
+    pub(crate) fn new(input: &Value) -> Self {
+        Self {
+            kind: command_kind(input),
+            started: false,
+            before: None,
+        }
+    }
+
+    /// Called once the call is allowed and about to run, so an edit the
+    /// user makes while deciding is not taken for the command's.
+    pub(crate) fn start(&mut self, workspace_root: &Path) {
+        self.started = true;
+        // What a check writes, such as generated code, it has checked.
+        if self.kind != CommandKind::Check {
+            self.before = CodeSnapshot::take(workspace_root);
+        }
+    }
+}
+
+/// How the workspace stands since the last edit.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Standing {
+    /// Nothing was edited, or a check passed since.
+    #[default]
+    Settled,
+    Unchecked,
+    CheckFailed,
+    /// A check was asked for but not allowed to run.
+    CheckRefused,
+}
+
+/// What one turn edited and checked. It outlives a compaction in the middle
+/// of the turn.
 #[derive(Default)]
 pub(crate) struct TurnVerificationTracker {
     edited_paths: Vec<String>,
-    last_workspace_edit_round: Option<usize>,
-    last_command_round: Option<usize>,
-    last_passing_command_round: Option<usize>,
-    last_command_failed: bool,
+    standing: Standing,
     rejections: usize,
 }
 
@@ -65,58 +114,61 @@ impl TurnVerificationTracker {
         Self::default()
     }
 
+    fn edited(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        for path in paths {
+            if !self.edited_paths.contains(&path) {
+                self.edited_paths.push(path);
+            }
+        }
+        self.standing = Standing::Unchecked;
+    }
+
+    pub(crate) fn observe_command(
+        &mut self,
+        run: CommandRun,
+        workspace_root: &Path,
+        is_error: bool,
+    ) {
+        let changed = run
+            .before
+            .and_then(|before| Some(CodeSnapshot::take(workspace_root)?.changed_since(&before)))
+            .unwrap_or_default();
+        if !changed.is_empty() {
+            self.edited(changed);
+        } else if run.kind != CommandKind::Other && !self.edited_paths.is_empty() {
+            self.standing = match (run.started, is_error) {
+                (true, false) => Standing::Settled,
+                (true, true) => Standing::CheckFailed,
+                (false, _) if self.standing == Standing::Settled => Standing::Settled,
+                (false, _) => Standing::CheckRefused,
+            };
+        }
+    }
+
     pub(crate) fn observe_tool_call(
         &mut self,
-        round: usize,
         name: &str,
         input: &Value,
         is_error: bool,
         subagents: &SubagentCatalog,
     ) {
-        if name == "run_command" {
-            self.last_command_round = Some(round);
-            if is_error {
-                self.last_command_failed = true;
-            } else {
-                self.last_passing_command_round = Some(round);
-                self.last_command_failed = false;
-            }
-            return;
-        }
         if is_error {
             return;
         }
         match name {
-            "apply_patch" => {
-                let paths: Vec<String> = touched_paths(name, input)
-                    .into_iter()
-                    .filter(|p| !is_scratch_path(p))
-                    .collect();
-                if !paths.is_empty() {
-                    for path in paths {
-                        if !self.edited_paths.contains(&path) {
-                            self.edited_paths.push(path);
-                        }
-                    }
-                    self.last_workspace_edit_round = Some(round);
-                }
-            }
-            TEXT_EDITOR_TOOL_NAME => {
+            "apply_patch" | TEXT_EDITOR_TOOL_NAME => {
                 if input.get("command").and_then(Value::as_str) == Some("view") {
                     return;
                 }
-                let paths: Vec<String> = touched_paths(name, input)
-                    .into_iter()
-                    .filter(|p| !is_scratch_path(p))
-                    .collect();
-                if !paths.is_empty() {
-                    for path in paths {
-                        if !self.edited_paths.contains(&path) {
-                            self.edited_paths.push(path);
-                        }
-                    }
-                    self.last_workspace_edit_round = Some(round);
-                }
+                self.edited(
+                    touched_paths(name, input)
+                        .into_iter()
+                        .filter(|p| !is_scratch_path(p))
+                        .collect(),
+                );
             }
             AGENT_TOOL_NAME => {
                 let writable = input
@@ -127,10 +179,7 @@ impl TurnVerificationTracker {
                     // edit is never missed.
                     .is_some_and(|kind| kind.tools.may_change_workspace(&|_| false));
                 if writable {
-                    if !self.edited_paths.iter().any(String::is_empty) {
-                        self.edited_paths.push(String::new());
-                    }
-                    self.last_workspace_edit_round = Some(round);
+                    self.edited(vec![String::new()]);
                 }
             }
             _ => {}
@@ -145,30 +194,21 @@ impl TurnVerificationTracker {
         if self.rejections >= MAX_VERIFY_REJECTIONS {
             return None;
         }
-        let edit_round = self.last_workspace_edit_round?;
+        let (reason, base_prompt) = match self.standing {
+            // Asking again for what was refused would only be refused again.
+            Standing::Settled | Standing::CheckRefused => return None,
+            Standing::CheckFailed => (
+                "last_verification_command_failed",
+                "Your last verification command failed. Fix the remaining issue and re-run the verification command with run_command before finishing.",
+            ),
+            Standing::Unchecked => (
+                "workspace_edited_without_verification",
+                "You edited workspace files without running a verification command afterwards. Run the project's tests or build with run_command to verify your changes before finishing.",
+            ),
+        };
         if !requires_command_verification(workspace_root, &self.edited_paths) {
             return None;
         }
-        let command_failed_after_edit = self.last_command_failed
-            && self
-                .last_command_round
-                .is_some_and(|cmd_round| cmd_round >= edit_round);
-        let unverified_edit = self
-            .last_passing_command_round
-            .is_none_or(|cmd_round| cmd_round < edit_round);
-        let (reason, base_prompt) = if command_failed_after_edit {
-            (
-                "last_verification_command_failed",
-                "Your last verification command failed. Fix the remaining issue and re-run the verification command with run_command before finishing.",
-            )
-        } else if unverified_edit {
-            (
-                "workspace_edited_without_verification",
-                "You edited workspace files without running a verification command afterwards. Run the project's tests or build with run_command to verify your changes before finishing.",
-            )
-        } else {
-            return None;
-        };
 
         self.rejections += 1;
         let mut prompt = base_prompt.to_string();
@@ -189,6 +229,13 @@ impl TurnVerificationTracker {
             reason: reason.to_string(),
             prompt,
         })
+    }
+
+    /// What the user is told when the turn ends with code no check covers.
+    pub(crate) fn unverified_notice(&self) -> Option<String> {
+        (self.standing != Standing::Settled
+            && self.edited_paths.iter().any(|p| is_code_or_build_path(p)))
+        .then(|| UNVERIFIED_NOTICE.to_string())
     }
 }
 
@@ -284,28 +331,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn observe_run(
+        tracker: &mut TurnVerificationTracker,
+        root: &Path,
+        input: Value,
+        is_error: bool,
+    ) {
+        let mut run = CommandRun::new(&input);
+        run.start(root);
+        tracker.observe_command(run, root, is_error);
+    }
+
     #[test]
     fn read_only_turn_without_edits_never_triggers_rejection() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("lib.py"), "x = 1\n").unwrap();
         let subagents = SubagentCatalog::builtin();
         let mut tracker = TurnVerificationTracker::new();
+        tracker.observe_tool_call("read_file", &json!({"path": "lib.py"}), false, &subagents);
+        tracker.observe_tool_call("search_text", &json!({"pattern": "x"}), false, &subagents);
         tracker.observe_tool_call(
-            1,
-            "read_file",
-            &json!({"path": "lib.py"}),
-            false,
-            &subagents,
-        );
-        tracker.observe_tool_call(
-            1,
-            "search_text",
-            &json!({"pattern": "x"}),
-            false,
-            &subagents,
-        );
-        tracker.observe_tool_call(
-            1,
             TEXT_EDITOR_TOOL_NAME,
             &json!({"command": "view", "path": "lib.py"}),
             false,
@@ -321,14 +366,12 @@ mod tests {
         let subagents = SubagentCatalog::builtin();
         let mut tracker = TurnVerificationTracker::new();
         tracker.observe_tool_call(
-            1,
             "apply_patch",
             &json!({"patch": "*** Begin Patch\n*** Add File: .socium/scratch/probe.py\n+print(1)\n*** End Patch"}),
             false,
             &subagents,
         );
         tracker.observe_tool_call(
-            1,
             TEXT_EDITOR_TOOL_NAME,
             &json!({"command": "create", "path": "./.socium/scratch/check.py", "file_text": "pass\n"}),
             false,
@@ -344,7 +387,6 @@ mod tests {
         let subagents = SubagentCatalog::builtin();
         let mut tracker = TurnVerificationTracker::new();
         tracker.observe_tool_call(
-            1,
             "apply_patch",
             &json!({"patch": "*** Begin Patch\n*** Update File: lib.py\n@@\n-x = 1\n+x = 2\n*** End Patch"}),
             false,
@@ -368,18 +410,16 @@ mod tests {
         let subagents = SubagentCatalog::builtin();
         let mut tracker = TurnVerificationTracker::new();
         tracker.observe_tool_call(
-            1,
             TEXT_EDITOR_TOOL_NAME,
             &json!({"command": "str_replace", "path": "lib.py", "old_str": "1", "new_str": "2"}),
             false,
             &subagents,
         );
-        tracker.observe_tool_call(
-            1,
-            "run_command",
-            &json!({"command": ["pytest"]}),
+        observe_run(
+            &mut tracker,
+            root.path(),
+            json!({"command": ["pytest"]}),
             false,
-            &subagents,
         );
         assert!(
             tracker.check_before_stop(root.path(), None).is_none(),
@@ -388,7 +428,6 @@ mod tests {
 
         // A later edit in round 2 invalidates the round 1 command.
         tracker.observe_tool_call(
-            2,
             TEXT_EDITOR_TOOL_NAME,
             &json!({"command": "str_replace", "path": "lib.py", "old_str": "2", "new_str": "3"}),
             false,
@@ -402,18 +441,16 @@ mod tests {
         // Fresh tracker where the final verification command failed.
         let mut failing = TurnVerificationTracker::new();
         failing.observe_tool_call(
-            1,
             TEXT_EDITOR_TOOL_NAME,
             &json!({"command": "str_replace", "path": "lib.py", "old_str": "1", "new_str": "2"}),
             false,
             &subagents,
         );
-        failing.observe_tool_call(
-            2,
-            "run_command",
-            &json!({"command": ["pytest"]}),
+        observe_run(
+            &mut failing,
+            root.path(),
+            json!({"command": ["pytest"]}),
             true,
-            &subagents,
         );
         let rejection = failing
             .check_before_stop(root.path(), None)
@@ -428,7 +465,6 @@ mod tests {
         let subagents = SubagentCatalog::builtin();
         let mut tracker = TurnVerificationTracker::new();
         tracker.observe_tool_call(
-            1,
             TEXT_EDITOR_TOOL_NAME,
             &json!({"command": "str_replace", "path": "settings.ini", "old_str": "[server]", "new_str": "[client]"}),
             false,

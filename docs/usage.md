@@ -72,6 +72,24 @@ throwaway environment.
   where failures are reported; each stream is saved under `.socium/outputs/`
   (up to 8 MiB).
 
+## Checks before a turn ends
+
+When the main agent changed code and is about to end the turn, Socium looks for
+a check, such as the project's tests, that passed after the last change. If
+there is none, it asks the model once to run one. If the turn still ends without
+one, a notice says so.
+
+- Edits made by commands, such as `sed -i`, count like those of the file tools.
+  They are found by comparing the workspace's code files before and after the
+  command, in workspaces of up to 50,000 entries, and not in build output
+  such as `target` and `dist`.
+- Commands that only show, move, or format files, such as `cat`, `git status`,
+  and `cargo fmt`, are not checks. A script run by an interpreter is one unless
+  it changed code, and any other command is one.
+- Socium goes by the exit status, so a failure hidden by a pipe or `|| true`
+  counts as passing.
+- A check you denied is not asked for again.
+
 ## Activity pane
 
 The Activity pane shows the model's reasoning summaries and progress updates,
