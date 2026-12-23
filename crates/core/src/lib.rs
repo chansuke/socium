@@ -1826,6 +1826,8 @@ impl AgentService {
                         .unwrap_or(self.provider.as_ref()),
                     &self.compaction_model,
                 ),
+                compact_at_tokens: self.active_model.compact_at_tokens,
+                compaction_threshold_override: self.compaction_threshold_override,
                 rounds_done,
                 tools: &self.tools,
                 subagents: &self.subagents,

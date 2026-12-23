@@ -1877,6 +1877,96 @@ async fn a_window_that_fills_mid_turn_is_compacted_and_the_turn_goes_on() {
     assert_eq!(agent.messages.len(), 4 + 4);
 }
 
+/// Two rounds that each read about 370k tokens, in a window of a million.
+fn reads_past_the_threshold(root: &std::path::Path) -> [ProviderResponse; 2] {
+    [large_reads(root, 20, 78_000), large_reads(root, 20, 78_000)]
+}
+
+/// The requests that carry the reads of more than one round.
+fn requests_with_both_reads(requests: &[serde_json::Value]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.to_string().len() > 2_500_000)
+        .count()
+}
+
+#[tokio::test]
+async fn a_turn_compacts_at_the_threshold_long_before_a_large_window_fills() {
+    let root = tempfile::tempdir().unwrap();
+    let [first, second] = reads_past_the_threshold(root.path());
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(first),
+            Ok(second),
+            Ok(text_provider_response("1. User request: read all", None)),
+            Ok(text_provider_response("done", None)),
+        ],
+        10_000,
+    );
+    agent.active_model.context_window = Some(1_000_000);
+    let reply = agent.submit("read all".into()).await.unwrap();
+    assert_eq!(reply.text, "done");
+    let requests = requests.lock().unwrap();
+    // The results of a round reach the model before they are summarized, so
+    // the first round, already past the threshold alone, is not compacted.
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests_with_both_reads(&requests), 0);
+    assert!(
+        requests[3]
+            .to_string()
+            .contains("1. User request: read all")
+    );
+}
+
+#[tokio::test]
+async fn a_subagent_compacts_at_the_threshold_as_the_main_agent_does() {
+    let root = tempfile::tempdir().unwrap();
+    let [first, second] = reads_past_the_threshold(root.path());
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(response(&[(
+                "agent",
+                json!({"description": "Read", "prompt": "Read all", "agent_type": "explorer"}),
+            )])),
+            Ok(first),
+            Ok(second),
+            Ok(text_provider_response("1. User request: read all", None)),
+            Ok(text_provider_response("report", None)),
+            Ok(text_provider_response("done", None)),
+        ],
+        10_000,
+    );
+    agent.active_model.context_window = Some(1_000_000);
+    let reply = agent.submit("delegate".into()).await.unwrap();
+    assert_eq!(reply.text, "done");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests_with_both_reads(&requests), 0);
+    assert!(requests[5].to_string().contains("report"));
+}
+
+#[tokio::test]
+async fn a_threshold_below_what_a_compaction_keeps_does_not_compact_every_round() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "hello\n").unwrap();
+    let read = || Ok(response(&[("read_file", json!({"path": "a.txt"}))]));
+    let (mut agent, requests) = scripted_agent(
+        root.path(),
+        vec![
+            read(),
+            read(),
+            read(),
+            Ok(text_provider_response("done", None)),
+        ],
+        1000,
+    );
+    agent.active_model.compact_at_tokens = Some(1);
+    assert_eq!(agent.submit("read".into()).await.unwrap().text, "done");
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
 #[tokio::test]
 async fn cancelling_a_compaction_ends_the_turn_and_leaves_the_summary_alone() {
     for mid_turn in [true, false] {

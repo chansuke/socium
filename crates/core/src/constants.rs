@@ -55,8 +55,8 @@ pub const MAX_SUMMARY_LINE_CHARACTERS: usize = 240;
 pub const MAX_SUMMARY_CHARACTERS: usize = 4_000;
 // Compaction: summarize old conversation with a cheap dedicated model so
 // long sessions stop resending their full history on every call.
-// Auto-compaction fires when the last measured prompt size reaches the
-// model's compact_at_tokens, DEFAULT_COMPACT_AT_TOKENS, or
+// Auto-compaction fires, before a turn or between its rounds, when the
+// prompt size reaches the model's compact_at_tokens, DEFAULT_COMPACT_AT_TOKENS, or
 // COMPACTION_TRIGGER_RATIO of the input budget, whichever is lowest
 // (override with the COMPACTION_TOKEN_THRESHOLD env var). Up to
 // COMPACTION_RETAIN_RECENT_MESSAGES of the newest messages are kept
