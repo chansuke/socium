@@ -1553,6 +1553,156 @@ async fn unverified_code_edit_is_nudged_once_and_discards_premature_reply_text()
     assert_eq!(reply.text, "finished without verify");
 }
 
+/// Submits one prompt; returns the reasons the turn was asked for a check,
+/// and the reply.
+async fn stop_checks(agent: &mut AgentService) -> (Vec<String>, AgentReply) {
+    let mut reasons = Vec::new();
+    let reply = agent
+        .submit_with_progress("fix answer".into(), |progress| {
+            if let AgentProgress::Activity(event) = progress
+                && let ActivityKind::StopVerificationRejected { reason, .. } = event.kind
+            {
+                reasons.push(reason);
+            }
+        })
+        .await
+        .unwrap();
+    (reasons, reply)
+}
+
+fn command(argv: &[&str]) -> ProviderResponse {
+    response(&[("run_command", json!({"command": argv}))])
+}
+
+#[tokio::test]
+async fn a_stop_is_checked_against_what_commands_did_not_that_one_passed() {
+    let edit = || patch_call("lib.rs", "one", "two");
+    let unverified = "workspace_edited_without_verification";
+    let failed = "last_verification_command_failed";
+    // `./check` stands for a project's tests.
+    for (case, steps, expected, noticed) in [
+        (
+            "a passing check",
+            vec![edit(), command(&["./check"])],
+            None,
+            false,
+        ),
+        (
+            "a command that checks nothing",
+            vec![edit(), command(&["true"])],
+            Some(unverified),
+            true,
+        ),
+        (
+            "an edit made by a command",
+            vec![command(&["sed", "-i", "s/one/two/", "lib.rs"])],
+            Some(unverified),
+            true,
+        ),
+        (
+            "an edit made by a command after the check",
+            vec![
+                edit(),
+                command(&["./check"]),
+                command(&["sh", "-c", "echo three > lib.rs"]),
+            ],
+            Some(unverified),
+            true,
+        ),
+        (
+            "a search without a match after the check",
+            vec![
+                edit(),
+                command(&["./check"]),
+                command(&["grep", "absent", "lib.rs"]),
+            ],
+            None,
+            false,
+        ),
+        (
+            "a failing check",
+            vec![edit(), command(&["./check", "fail"])],
+            Some(failed),
+            true,
+        ),
+        (
+            "commands that change nothing",
+            vec![command(&["cat", "lib.rs"])],
+            None,
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("lib.rs"), "one\n").unwrap();
+        let check = root.path().join("check");
+        std::fs::write(&check, "#!/bin/sh\ntest -z \"$1\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&check, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut replies = steps.into_iter().map(Ok).collect::<Vec<_>>();
+        replies.push(Ok(text_provider_response("done", None)));
+        if expected.is_some() {
+            replies.push(Ok(text_provider_response("done", None)));
+        }
+        let (mut agent, _) = scripted_agent(root.path(), replies, 1000);
+        Arc::make_mut(&mut agent.settings).approval.mode = ApprovalMode::Auto;
+        let (reasons, reply) = stop_checks(&mut agent).await;
+        assert_eq!(
+            reasons,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{case}: {}",
+            reply.text
+        );
+        assert_eq!(
+            reply.notices.iter().any(|n| n.contains("no check passed")),
+            noticed,
+            "{case}: {:?}",
+            reply.notices
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_was_not_allowed_is_reported_and_not_asked_for_again() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "one\n").unwrap();
+    let (mut agent, _) = scripted_agent(
+        root.path(),
+        vec![
+            Ok(patch_call("lib.rs", "one", "two")),
+            Ok(command(&["cargo", "test"])),
+            Ok(text_provider_response("could not run the tests", None)),
+        ],
+        1000,
+    );
+    Arc::make_mut(&mut agent.settings).approval.deny = vec![vec!["cargo".into()]];
+    let (reasons, reply) = stop_checks(&mut agent).await;
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert_eq!(reply.text, "could not run the tests");
+    assert_eq!(reply.notices.len(), 1, "{:?}", reply.notices);
+}
+
+#[tokio::test]
+async fn an_edit_is_still_unverified_after_a_compaction_in_its_turn() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "one\n").unwrap();
+    let reads = large_reads(root.path(), 20, 20_000);
+    let (mut agent, _) = nearly_full_agent(
+        root.path(),
+        vec![
+            Ok(patch_call("lib.rs", "one", "two")),
+            Ok(reads),
+            Ok(text_provider_response("1. User request: a fix", None)),
+            Ok(text_provider_response("done", None)),
+            Ok(text_provider_response("done", None)),
+        ],
+    );
+    let (reasons, _) = stop_checks(&mut agent).await;
+    assert!(agent.summary_state.summary.is_some());
+    assert_eq!(reasons, ["workspace_edited_without_verification"]);
+}
+
 /// Writes `count` files of about `bytes` each and returns a response that
 /// reads them all in one round.
 fn large_reads(root: &std::path::Path, count: usize, bytes: usize) -> ProviderResponse {
