@@ -11,6 +11,7 @@ import type { Client } from "@socium/client";
 import { maxPromptLength } from "@socium/client/protocol";
 import type { Message, Plan, PlanTaskStatus, WorkspaceState } from "@socium/client/protocol";
 import { describeActivity, planProgress, planStatusLabels } from "@socium/client/progress";
+import { HostPicture } from "./HostPicture";
 import { createPairingStorage } from "./hostStorage";
 import type { StorageProblem } from "./hostStorage";
 import { MarkdownText } from "./MarkdownText";
@@ -361,6 +362,7 @@ function Conversation({ client, state, error, disabled }: {
 }) {
   const [prompt, setPrompt] = useState("");
   const messages = [...state.messages, ...(state.turn?.messages ?? [])];
+  const latestPicture = messages.reduce((latest, { images }, index) => images?.length ? index : latest, -1);
   const list = useRef<FlatList<Message>>(null);
   const follow = useRef(true);
   const turn = state.turn;
@@ -380,7 +382,8 @@ function Conversation({ client, state, error, disabled }: {
       <FlatList
         ref={list}
         data={messages}
-        renderItem={({ item }) => <MessageCard message={item} />}
+        renderItem={({ item, index }) => <MessageCard client={client} message={item} latest={index === latestPicture} />}
+        extraData={latestPicture}
         keyExtractor={(_, index) => String(index)}
         style={styles.flex}
         contentContainerStyle={styles.timeline}
@@ -401,7 +404,7 @@ function Conversation({ client, state, error, disabled }: {
         }
         ListFooterComponent={
           <>
-            {turn?.draft ? <MessageCard message={{ role: "assistant", text: turn.draft }} /> : null}
+            {turn?.draft ? <MessageCard client={client} message={{ role: "assistant", text: turn.draft }} /> : null}
             {turn && !approval && (
               <View style={styles.activity}>
                 <ActivityIndicator size="small" color={palette.mint} />
@@ -420,6 +423,9 @@ function Conversation({ client, state, error, disabled }: {
             <Text accessibilityRole="header" style={styles.title}>Approval required · {approval.tool}</Text>
             {!!approval.summary && <Text style={styles.muted}>{approval.summary}</Text>}
             {approval.requestedBy && <Text style={styles.muted}>{approval.requestedBy}</Text>}
+            {approval.image && (
+              <HostPicture key={approval.image.file} client={client} image={approval.image} label="The host's screen, with the application this request is about" />
+            )}
             <ScrollView style={styles.review} nestedScrollEnabled>
               <Text selectable style={styles.code}>{approval.input}</Text>
             </ScrollView>
@@ -554,8 +560,10 @@ function HostNotices({ warnings }: { warnings: string[] }) {
   );
 }
 
-function MessageCard({ message }: { message: Message }) {
-  if (message.role === "tool" || message.role === "tool_error") return <ToolCard message={message} />;
+function MessageCard({ client, message, latest = false }: { client: Client; message: Message; latest?: boolean }) {
+  if (message.role === "tool" || message.role === "tool_error") {
+    return <ToolCard client={client} message={message} latest={latest} />;
+  }
   const label = { user: "You", assistant: "Socium", system: "System" }[message.role];
   return (
     <View style={[styles.message, message.role === "user" && styles.messagePanel]}>
@@ -567,11 +575,18 @@ function MessageCard({ message }: { message: Message }) {
   );
 }
 
-/** A tool call as its first line, which opens to the full output, as on the web. */
-function ToolCard({ message }: { message: Message }) {
-  const [open, setOpen] = useState(false);
+/**
+ * A tool call as its first line, which opens to the full output, as on the
+ * web. The latest pictures are open until newer ones arrive or the user
+ * closes them.
+ */
+function ToolCard({ client, message, latest }: { client: Client; message: Message; latest: boolean }) {
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const open = chosen ?? latest;
   const [title = "", ...rest] = message.text.split("\n");
-  const body = rest.join("\n");
+  const output = rest.join("\n");
+  const images = message.images ?? [];
+  const body = output || images.length > 0;
   const failed = message.role === "tool_error";
   const summary = (
     <View style={styles.toolSummary}>
@@ -587,16 +602,19 @@ function ToolCard({ message }: { message: Message }) {
           accessibilityLabel={`${failed ? "Tool error" : "Tool"}: ${title}`}
           accessibilityHint={open ? "Hides the output" : "Shows the output"}
           accessibilityState={{ expanded: open }}
-          onPress={() => setOpen(!open)}
+          onPress={() => setChosen(!open)}
           style={({ pressed }) => pressed && styles.dim}
         >
           {summary}
         </Pressable>
       ) : summary}
-      {open && body ? (
+      {open && images.map((image, index) => (
+        <HostPicture key={`${index}:${image.file}`} client={client} image={image} label={`Picture ${index + 1} from ${title}`} />
+      ))}
+      {open && output ? (
         <ScrollView style={styles.toolOutput} nestedScrollEnabled>
           <ScrollView horizontal nestedScrollEnabled>
-            <Text selectable style={styles.code}>{body}</Text>
+            <Text selectable style={styles.code}>{output}</Text>
           </ScrollView>
         </ScrollView>
       ) : null}

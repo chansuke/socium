@@ -36,6 +36,8 @@ export const styles = StyleSheet.create({
   toolTitle: { flex: 1, color: palette.muted, fontSize: 13, lineHeight: 20 },
   toolError: { color: "#f9b8ac" },
   toolOutput: { maxHeight: 320, backgroundColor: palette.background, borderRadius: 7, padding: 8 },
+  picture: { width: "100%", justifyContent: "center", backgroundColor: palette.background, borderRadius: 7, overflow: "hidden" },
+  pictureImage: { width: "100%", height: "100%" },
   messagePanel: { borderColor: palette.edge, borderWidth: 1, borderRadius: 10, backgroundColor: palette.panel },
   body: { color: palette.text, fontSize: 16, lineHeight: 24 },
   code: { color: palette.text, fontFamily: monospace, fontSize: 13, lineHeight: 19 },
