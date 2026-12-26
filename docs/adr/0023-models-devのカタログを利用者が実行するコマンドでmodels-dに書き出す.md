@@ -10,6 +10,8 @@ links:
   kind: relates-to
 - target: 34
   kind: amendedby
+- target: 40
+  kind: amendedby
 ---
 
 # models.devのカタログを利用者が実行するコマンドでmodels.dに書き出す

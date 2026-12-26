@@ -148,6 +148,30 @@ compacted (default 200000, or 80% of the input budget if that is lower), and
 `price` gives its US dollar prices per million tokens so the status line can
 show the session's cost; Socium ships no prices.
 
+### Fireworks AI
+
+Set `FIREWORKS_API_KEY` to a key from https://app.fireworks.ai, import the
+serverless models, and choose one with `/model`:
+
+```sh
+socium models import fireworks-ai
+```
+
+Aliases look like `fireworks-ai/accounts/fireworks/models/glm-5p3`. For a
+shorter alias, or a model deployed on your own account, start from the
+Fireworks entries in [`models.toml.example`](../models.toml.example). The
+import sets two things for Fireworks:
+
+- `session_header = "x-session-affinity"`, which keeps a conversation on the
+  same [prompt cache](https://docs.fireworks.ai/guides/prompt-caching).
+- The `reasoning_content` feature, because Fireworks requires a model's
+  [earlier reasoning](https://docs.fireworks.ai/guides/reasoning) back between
+  tool calls.
+
+Which `EFFORT` levels a model accepts, and how it maps the others, differs by
+model. Models whose names end in `-spot` need an account tier with access to
+[Spot](https://docs.fireworks.ai/serverless/serverless-modes).
+
 ### Wire formats
 
 - `wire = "anthropic"` speaks Anthropic Messages. Anthropic extensions
@@ -160,9 +184,11 @@ show the session's cost; Socium ships no prices.
 - `wire = "openai-chat"` speaks OpenAI Chat Completions: OpenAI itself
   (`https://api.openai.com/v1`), Ollama Cloud (`https://ollama.com/v1`),
   OpenRouter, or a local server such as Ollama (`http://localhost:11434/v1`).
-  These providers use Bearer authentication, and only the `effort` feature
-  applies, sent as `reasoning_effort`. Reasoning text that some servers stream
-  is shown in the Activity pane but not kept in the history.
+  These providers use Bearer authentication, and two features apply: `effort`,
+  sent as `reasoning_effort`, and `reasoning_content`. Reasoning text that some
+  servers stream is shown in the Activity pane. Models that list
+  `reasoning_content` also have it kept in the history and sent back to the
+  model that wrote it.
 - `wire = "openai-responses"` speaks the OpenAI Responses API
   (`https://api.openai.com/v1`), which lets reasoning models such as GPT-6
   Astra call tools; Chat Completions rejects tools with reasoning on that

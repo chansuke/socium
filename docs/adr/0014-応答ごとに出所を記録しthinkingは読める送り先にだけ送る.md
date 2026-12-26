@@ -3,6 +3,9 @@ number: 14
 title: 応答ごとに出所を記録しthinkingは読める送り先にだけ送る
 status: proposed
 date: 2026-11-15
+links:
+- target: 40
+  kind: amendedby
 ---
 
 # 応答ごとに出所を記録しthinkingは読める送り先にだけ送る
