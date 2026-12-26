@@ -494,6 +494,23 @@ result of the first tool call that reads or edits a path there, and again
 after it changes. Files outside the workspace (through a symlink) or over
 32 KiB are not used, and Socium says so.
 
+## Memory
+
+With `[memory] enabled = true` in `config.toml`, the model keeps notes for
+later sessions in `.socium/memory/` of the workspace: your preferences and
+corrections, decisions, and work left open. It writes them with its ordinary
+file tools, and every change asks with its diff, whatever `approval` allows;
+only `--dangerously-skip-permissions` skips that. Memory is off by default.
+
+A session starts with the index, `.socium/memory/MEMORY.md`, up to 200 lines
+or 25 KiB, and the model reads the other notes when it needs them. A note
+saved during a session reaches the index of the next one (a new start,
+`/clear`, or resuming another session), so the prompt cache is kept. The
+notes are sent to the model provider like any file the model reads. They are
+plain Markdown: edit or delete them yourself at any time. Commands and
+sandboxed MCP servers cannot see them, and a Git worktree has its own. Put
+rules for everyone who works on the project in `AGENTS.md` instead.
+
 ## Subagent types
 
 Define your own subagent types in `~/.config/socium/agents/*.md` (or
