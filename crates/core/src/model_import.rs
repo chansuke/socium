@@ -116,10 +116,21 @@ const PACKAGES: &[Package] = &[
 /// user can put in an environment variable.
 const OAUTH_ONLY: &[&str] = &["github-copilot"];
 
-/// Providers that take requests only with a per-conversation session ID
-/// in a header, and that header. OpenCode Go refuses clients that send
-/// none (https://opencode.ai/docs/go, read on 2026-11-26).
-const SESSION_HEADERS: &[(&str, &str)] = &[("opencode-go", "x-opencode-session")];
+/// Providers that ask for a per-conversation session ID in a header, and
+/// that header. OpenCode Go refuses clients that send none
+/// (https://opencode.ai/docs/go, read on 2026-11-26). Fireworks routes the
+/// requests of one ID to the same prompt cache
+/// (https://docs.fireworks.ai/guides/prompt-caching, read on 2026-12-26).
+const SESSION_HEADERS: &[(&str, &str)] = &[
+    ("opencode-go", "x-opencode-session"),
+    ("fireworks-ai", "x-session-affinity"),
+];
+
+/// Providers whose reasoning models take their `reasoning_content` back.
+/// Fireworks says clients "MUST include" it between tool calls, and that a
+/// model without interleaved thinking ignores it
+/// (https://docs.fireworks.ai/guides/reasoning, read on 2026-12-26).
+const REASONING_SENT_BACK: &[&str] = &["fireworks-ai"];
 
 /// Providers whose free models may be used only from their own client.
 /// OpenCode says "Free-tier chat models require OpenCode"
@@ -318,7 +329,7 @@ pub fn import(
             ));
             continue;
         }
-        match map_model(&provider, &model) {
+        match map_model(provider_id, &provider, &model) {
             Ok((key, features)) => mapped.push(Mapped {
                 key,
                 alias,
@@ -408,6 +419,7 @@ pub fn import(
 
 /// The socium endpoint and features of a model, or why it is skipped.
 fn map_model(
+    provider_id: &str,
     provider: &CatalogProvider,
     model: &CatalogModel,
 ) -> Result<((&'static str, String), &'static [&'static str]), String> {
@@ -436,14 +448,19 @@ fn map_model(
         provider,
         model.provider.as_ref().unwrap_or(&ModelEndpoint::default()),
     )?;
-    let features: &'static [&'static str] =
-        if key.0 == ANTHROPIC && key.1 == ANTHROPIC_BASE_URL && model.id.starts_with("claude-") {
-            CLAUDE_FEATURES
-        } else if model.reasoning {
-            &["effort"]
-        } else {
-            &[]
-        };
+    let features: &'static [&'static str] = if key.0 == ANTHROPIC
+        && key.1 == ANTHROPIC_BASE_URL
+        && model.id.starts_with("claude-")
+    {
+        CLAUDE_FEATURES
+    } else if model.reasoning && key.0 == OPENAI_CHAT && REASONING_SENT_BACK.contains(&provider_id)
+    {
+        &["effort", "reasoning_content"]
+    } else if model.reasoning {
+        &["effort"]
+    } else {
+        &[]
+    };
     Ok((key, features))
 }
 
@@ -840,7 +857,7 @@ mod tests {
             assert!(err.contains(reason), "{id}: {err}");
         }
         let summary = summarize(&catalog);
-        assert_eq!(summary.len(), 9);
+        assert_eq!(summary.len(), 10);
         let line = |id: &str| summary.iter().find(|line| line.id == id).unwrap();
         assert_eq!(line("opencode").importable, Ok(4));
         assert_eq!(line("opencode").catalog_models, 6);
@@ -945,6 +962,46 @@ mod tests {
                 .values()
                 .all(|provider| provider.session_header.is_none())
         );
+    }
+
+    #[test]
+    fn fireworks_models_send_reasoning_back_and_name_their_session() {
+        let fireworks = imported("fireworks-ai");
+        assert_eq!(
+            fireworks.endpoints,
+            [endpoint(
+                "fireworks-ai",
+                OPENAI_CHAT,
+                "https://api.fireworks.ai/inference/v1"
+            )]
+        );
+        assert!(fireworks.skipped.is_empty());
+        let registry = ModelRegistry::from_toml(&fireworks.toml).unwrap();
+        let provider = registry.provider("fireworks-ai").unwrap();
+        assert_eq!(provider.api_key_env.as_deref(), Some("FIREWORKS_API_KEY"));
+        assert_eq!(
+            provider.session_header.as_ref().map(|name| name.as_str()),
+            Some("x-session-affinity")
+        );
+
+        let glm = registry
+            .find("fireworks-ai/accounts/fireworks/models/glm-5p3")
+            .unwrap();
+        assert_eq!(glm.id, "accounts/fireworks/models/glm-5p3");
+        assert!(glm.features.effort && glm.features.reasoning_content);
+        assert_eq!(glm.price.unwrap().cache_read, Some(0.26));
+        // Its output limit equals the window, so the default limit applies.
+        let kimi = registry
+            .find("fireworks-ai/accounts/fireworks/routers/kimi-k3-fast")
+            .unwrap();
+        assert!(kimi.features.reasoning_content);
+        assert_eq!(
+            (kimi.context_window, kimi.max_output_tokens),
+            (Some(1_048_576), None)
+        );
+
+        // Other providers have not said they take it.
+        assert!(!imported("opencode").toml.contains("reasoning_content"));
     }
 
     #[test]
