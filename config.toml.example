@@ -78,6 +78,10 @@ enabled = false
 # and each session starts with their index, MEMORY.md. Every change to a note
 # asks. Off unless set to true.
 enabled = false
+# Longer conversations are summarized in the background with the compaction
+# model, which is billed, and the next new session starts with the latest
+# summary. Nobody reviews it first. Off unless set to true.
+session_summaries = false
 
 # MCP servers whose tools the model may call. A table has either `command`,
 # a local server started over stdio when Socium starts, or `url`, a remote

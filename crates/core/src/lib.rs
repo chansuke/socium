@@ -54,6 +54,7 @@ use crate::agent::context::{
     context_metrics_for_input, history_input_tokens, prepare_context_messages,
     resolve_context_budget,
 };
+use crate::agent::session_summary;
 use crate::agent::subagent::catalog::{
     SubagentCatalog, SubagentModel, SubagentType, load_user_types,
 };
@@ -160,9 +161,9 @@ pub struct Rewound {
 /// Everything that changes together when the model changes.
 struct ModelTarget {
     model: ModelConfig,
-    provider: Box<dyn Provider>,
+    provider: Arc<dyn Provider>,
     /// `None` summarizes with `provider`.
-    compaction_provider: Option<Box<dyn Provider>>,
+    compaction_provider: Option<Arc<dyn Provider>>,
     compaction_model: String,
     warnings: Vec<String>,
 }
@@ -210,8 +211,8 @@ impl ModelTarget {
         };
         Ok(Self {
             model,
-            provider,
-            compaction_provider,
+            provider: provider.into(),
+            compaction_provider: compaction_provider.map(Into::into),
             compaction_model,
             warnings,
         })
@@ -242,6 +243,9 @@ pub struct CompactionReport {
 
 pub struct AgentService {
     control: TaskControl,
+    /// The background summary being written. Before `state_lock`, so it is
+    /// dropped, and its thread joined, while the lock is still held.
+    session_summary: Option<session_summary::Running>,
     state_lock: Option<crate::state::WorkspaceLock>,
     workspace_root: PathBuf,
     /// The conversation saved under `.socium/sessions/<id>/`.
@@ -260,8 +264,8 @@ pub struct AgentService {
     /// Alias chosen with `/model` and saved with the conversation. `None`
     /// leaves the choice to `MODEL` and the registry default.
     selected_model: Option<String>,
-    provider: Box<dyn Provider>,
-    compaction_provider: Option<Box<dyn Provider>>,
+    provider: Arc<dyn Provider>,
+    compaction_provider: Option<Arc<dyn Provider>>,
     compaction_model: String,
     env: EnvLookup,
     /// `MAX_TOKENS`, used when the model sets no `max_output_tokens`.
@@ -294,9 +298,14 @@ pub struct AgentService {
     /// The framed instruction file alone, which subagents also get.
     project_instructions: Option<String>,
     /// How to keep notes and the index of those kept, when the user turned
-    /// `memory` on. Read when a session starts, not every turn, so saving a
-    /// note does not change the prompt and lose the prompt cache.
+    /// `memory` on, then the previous session's summary, when the user
+    /// turned `session_summaries` on. Read when a session starts, not every
+    /// turn, so saving a note does not change the prompt and lose the
+    /// prompt cache.
     memory: Option<String>,
+    /// What the next turn reports about memory: what `/clear` read, and why
+    /// a background summary failed.
+    memory_notices: Vec<String>,
     /// DeepSeek search, when the user turned `web_search` on and its key is
     /// set.
     web_search: Option<crate::tools::web_search::WebSearch>,
@@ -524,7 +533,7 @@ impl AgentService {
     ) -> Self {
         let target = ModelTarget {
             model: ModelConfig::ad_hoc(&model),
-            provider,
+            provider: provider.into(),
             compaction_provider: None,
             compaction_model: DEFAULT_COMPACTION_MODEL.to_string(),
             warnings: Vec::new(),
@@ -552,6 +561,7 @@ impl AgentService {
     ) -> Self {
         let mut service = Self {
             control: TaskControl::default(),
+            session_summary: None,
             state_lock: None,
             workspace_root,
             session_id,
@@ -583,6 +593,7 @@ impl AgentService {
             project_instructions: None,
             instructions_problem: None,
             memory: None,
+            memory_notices: Vec::new(),
             web_search: None,
             sandbox: SandboxCheck::Passed,
             mcp: McpStartup::Ready(None),
@@ -774,22 +785,99 @@ impl AgentService {
     /// instruction file and the memory index. A file that cannot be used is
     /// reported, not fatal.
     fn refresh_system_prompt(&mut self) {
-        if let Err(warning) = self.read_memory() {
-            self.warnings.push(warning);
-        }
+        let notices = self.read_memory();
+        self.warnings.extend(notices);
         if let Err(warning) = self.read_instructions() {
             self.warnings.push(warning);
         }
     }
 
-    /// Reads the memory index for a session that starts now. The next
-    /// `read_instructions`, before each turn, puts it in the prompt.
-    fn read_memory(&mut self) -> Result<(), String> {
-        self.memory = None;
+    /// Reads the memory index, and for a session without messages the
+    /// previous session's summary, for a session that starts now. The next
+    /// `read_instructions`, before each turn, puts them in the prompt.
+    /// Returns what to tell the user: what could not be read, and which
+    /// summary is used, since nobody approved it.
+    fn read_memory(&mut self) -> Vec<String> {
+        let mut notices = Vec::new();
+        let mut sections = String::new();
         if self.settings.memory {
-            self.memory = Some(instructions::memory_section(&self.workspace_root)?);
+            match instructions::memory_section(&self.workspace_root) {
+                Ok(section) => sections.push_str(&section),
+                Err(warning) => notices.push(warning),
+            }
         }
-        Ok(())
+        if self.settings.session_summaries && self.messages.is_empty() {
+            match session_summary::previous_session(&self.workspace_root, &self.session_id) {
+                Ok(Some((id, section))) => {
+                    sections.push_str(&section);
+                    notices.push(format!(
+                        "This session starts with a summary of session {id}, in .socium/sessions/{id}/{}",
+                        session_summary::FILE_NAME
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    notices.push(format!("The previous session's summary is not used: {err}"))
+                }
+            }
+        }
+        self.memory = (!sections.is_empty()).then_some(sections);
+        notices
+    }
+
+    /// After a turn: summarizes the conversation in the background for the
+    /// next session, when it grew enough and no summary is being written.
+    fn start_session_summary(&mut self) {
+        if !self.settings.session_summaries || self.session_summary.is_some() {
+            return;
+        }
+        let job = session_summary::Job {
+            root: self.workspace_root.clone(),
+            session_id: self.session_id.clone(),
+            request_session: self.request_session.clone(),
+            provider: self
+                .compaction_provider
+                .as_ref()
+                .unwrap_or(&self.provider)
+                .clone(),
+            model: self.compaction_model.clone(),
+            client: provider_http_client,
+            usage: self.session_usage.clone(),
+        };
+        match session_summary::Running::start(job, &self.messages) {
+            Ok(running) => self.session_summary = running,
+            Err(err) => self.summary_failed(&err.to_string()),
+        }
+    }
+
+    /// Takes the result of a background summary that has ended.
+    fn collect_session_summary(&mut self) {
+        if let Some(running) = self
+            .session_summary
+            .take_if(|running| running.is_finished())
+            && let Err(err) = running.result()
+        {
+            self.summary_failed(&err);
+        }
+    }
+
+    fn summary_failed(&mut self, reason: &str) {
+        self.memory_notices.push(format!(
+            "The summary for the next session was not written: {reason}"
+        ));
+    }
+
+    /// Waits for the background summary, for a caller about to exit, which
+    /// would cancel it; cancelling the task ends the wait and the summary.
+    /// Returns why it was not written, if it failed.
+    pub async fn finish_session_summary(&mut self) -> Vec<String> {
+        if let Some(mut running) = self.session_summary.take() {
+            running.wait(&self.control).await;
+            if let Err(err) = running.result() {
+                self.summary_failed(&err);
+            }
+        }
+        std::mem::take(&mut self.memory_notices)
     }
 
     /// Reads the root's instruction file again and rebuilds the system
@@ -1334,6 +1422,7 @@ impl AgentService {
             return self.note_reverted_files(point.prompt, restored_files);
         }
         let mut warnings = Vec::new();
+        self.session_summary = None;
         if let Err(err) = self.drop_turns_from(turn_id) {
             if restored_files.is_empty() {
                 return Err(err.into());
@@ -1343,6 +1432,13 @@ impl AgentService {
                 restored_files.join(", ")
             ))
             .into());
+        }
+        if let Err(err) =
+            session_summary::drop_turns_from(&self.workspace_root, &self.session_id, turn_id)
+        {
+            warnings.push(format!(
+                "The next session may start with a summary of the dropped turns: {err}"
+            ));
         }
         if let Err(err) = crate::activity_log::drop_turns_from(&self.activity_log_path(), turn_id) {
             warnings.push(format!(
@@ -1507,6 +1603,9 @@ impl AgentService {
     /// saved and can be resumed by its ID.
     pub fn clear(&mut self) -> std::io::Result<()> {
         self.ensure_state_lock()?;
+        // Cancels an unfinished one: the next session starts with what was
+        // saved before it, if anything.
+        self.session_summary = None;
         self.session_id = session::new_session_id(&self.workspace_root, Some(&self.session_id));
         self.session_name = None;
         self.request_session = session::new_request_session();
@@ -1515,9 +1614,7 @@ impl AgentService {
         self.summary_state = ConversationSummaryState::default();
         self.last_measured_usage = None;
         *self.session_usage.lock().unwrap_or_else(|e| e.into_inner()) = SessionUsage::default();
-        if let Err(warning) = self.read_memory() {
-            self.warnings.push(warning);
-        }
+        self.memory_notices = self.read_memory();
         Ok(())
     }
 
@@ -1576,6 +1673,7 @@ impl AgentService {
             CONVERSATION_STATE_FILE_NAME,
         ))?;
         let saved = state.active_model.clone();
+        self.session_summary = None;
         let previous_id = std::mem::replace(&mut self.session_id, target.id.clone());
         let previous_messages = std::mem::take(&mut self.messages);
         let previous_events = std::mem::take(&mut self.events);
@@ -1628,7 +1726,9 @@ impl AgentService {
             self.last_measured_usage = previous_usage;
             return Err(err.into());
         }
-        warnings.extend(self.read_memory().err());
+        // What was waiting is about the session left.
+        self.memory_notices.clear();
+        warnings.extend(self.read_memory());
         let needs_compaction = match self.history_pressure()? {
             Some((history, budget)) => {
                 warnings.push(format!(
@@ -1795,8 +1895,10 @@ impl AgentService {
             .unwrap_or_default();
         // Taken only now, so a turn that failed before this still leaves
         // them for the next one.
+        self.collect_session_summary();
         for message in std::mem::take(&mut self.mcp_warnings)
             .into_iter()
+            .chain(std::mem::take(&mut self.memory_notices))
             .chain(notices)
         {
             emit(&mut on_progress, ActivityKind::Warning { message });
@@ -1997,6 +2099,8 @@ impl AgentService {
         if let Some(scale) = outcome.estimate_scale {
             self.estimate_scale = scale;
         }
+        self.collect_session_summary();
+        self.start_session_summary();
         Ok(AgentReply {
             text: earlier_text
                 .into_iter()
@@ -2358,6 +2462,147 @@ mod tests {
         assert!(system(0).contains("<memory_index>\n(empty)\n"));
         assert_eq!(system(0), system(1));
         assert!(system(2).contains("- pnpm.md: use pnpm"), "{}", system(2));
+    }
+
+    fn summarizing_service(
+        root: &std::path::Path,
+        provider: ScriptedProvider,
+        messages: Vec<Message>,
+    ) -> AgentService {
+        let mut service = service_with_scripted_provider(root, provider, messages, None);
+        let (settings, _) =
+            crate::Settings::from_toml("[memory]\nsession_summaries = true", None).unwrap();
+        service.install_settings(settings);
+        service
+    }
+
+    /// About `tokens` tokens by the estimate for the test's Claude model.
+    fn long_request(word: &str, tokens: usize) -> String {
+        word.repeat(tokens * 7 / 2 / word.len() + 1)
+    }
+
+    #[tokio::test]
+    async fn a_long_conversation_is_summarized_for_the_next_new_session() {
+        let workspace = make_temp_dir("session_summary");
+        let root = workspace.path();
+        let used = TokenUsage {
+            input_tokens: 700,
+            output_tokens: 30,
+            ..TokenUsage::default()
+        };
+        let provider = ScriptedProvider::new(vec![
+            Ok(text_provider_response("short answer", None)),
+            Ok(text_provider_response("long answer", None)),
+            Ok(text_provider_response("SUMMARY ONE", Some(used))),
+            Ok(text_provider_response("more", None)),
+            Ok(text_provider_response("SUMMARY TWO", None)),
+            Ok(text_provider_response("next", None)),
+        ]);
+        let requests = provider.recorded_requests.clone();
+        let mut service = summarizing_service(root, provider, Vec::new());
+        let first = service.session_id.clone();
+
+        service.submit("short".into()).await.unwrap();
+        assert!(service.session_summary.is_none(), "too short to summarize");
+        service
+            .submit(long_request("alpha ", 10_000))
+            .await
+            .unwrap();
+        assert!(service.finish_session_summary().await.is_empty());
+        assert_eq!(service.session_usage().0, used);
+        service.submit(long_request("beta ", 5_000)).await.unwrap();
+        assert!(service.finish_session_summary().await.is_empty());
+
+        service.clear().unwrap();
+        let mut notes = Vec::new();
+        service
+            .submit_with_progress("hello".into(), |event| {
+                if let crate::AgentProgress::Activity(crate::ActivityEvent {
+                    kind: crate::ActivityKind::Warning { message },
+                    ..
+                }) = event
+                {
+                    notes.push(message);
+                }
+            })
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let update = requests[4]["messages"].to_string();
+        assert!(update.contains("SUMMARY ONE") && update.contains("beta"));
+        assert!(!update.contains("alpha"), "only what is new is sent");
+        assert!(!requests[3]["system"].to_string().contains("SUMMARY"));
+        let system = requests[5]["system"].as_str().unwrap();
+        assert!(system.contains("<previous_session>\nSUMMARY TWO\n</previous_session>"));
+        assert!(notes.iter().any(|note| note.contains(&first)), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_does_not_start_with_another_sessions_summary() {
+        let workspace = make_temp_dir("session_summary_resume");
+        let root = workspace.path();
+        let provider = ScriptedProvider::new(vec![
+            Ok(text_provider_response("first", None)),
+            Ok(text_provider_response("second", None)),
+            Ok(text_provider_response("SUMMARY", None)),
+        ]);
+        let mut service = summarizing_service(root, provider, Vec::new());
+        let short = service.session_id.clone();
+        service.submit("short".into()).await.unwrap();
+        service.clear().unwrap();
+        service
+            .submit(long_request("alpha ", 10_000))
+            .await
+            .unwrap();
+        service.finish_session_summary().await;
+
+        service.resume_session(&short).unwrap();
+        assert_eq!(service.memory, None);
+        service.clear().unwrap();
+        assert!(service.memory.unwrap().contains("SUMMARY"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_keeps_the_conversation_and_is_reported() {
+        let workspace = make_temp_dir("session_summary_failure");
+        let provider = ScriptedProvider::new(vec![
+            Ok(text_provider_response("answer", None)),
+            Err(crate::providers::error::ProviderError::Api(
+                "model unavailable".into(),
+            )),
+        ]);
+        let mut service = summarizing_service(workspace.path(), provider, Vec::new());
+        service
+            .submit(long_request("alpha ", 10_000))
+            .await
+            .unwrap();
+        let problems = service.finish_session_summary().await;
+        assert!(problems[0].contains("model unavailable"), "{problems:?}");
+        assert_eq!(service.messages.len(), 2);
+        service.clear().unwrap();
+        assert_eq!(service.memory, None);
+    }
+
+    #[tokio::test]
+    async fn rewinding_summarized_turns_drops_their_summary() {
+        let workspace = make_temp_dir("session_summary_rewind");
+        let provider = ScriptedProvider::new(vec![
+            Ok(text_provider_response("one", None)),
+            Ok(text_provider_response("two", None)),
+            Ok(text_provider_response("SUMMARY", None)),
+        ]);
+        let mut service = summarizing_service(workspace.path(), provider, Vec::new());
+        service.submit("keep".into()).await.unwrap();
+        service
+            .submit(long_request("alpha ", 10_000))
+            .await
+            .unwrap();
+        service.finish_session_summary().await;
+        service.rewind(2, crate::RewindMode::Conversation).unwrap();
+        service.clear().unwrap();
+        assert_eq!(service.memory, None);
     }
 
     /// The prompt cache reuses a request's leading bytes, so every round

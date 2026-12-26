@@ -187,6 +187,13 @@ pub(crate) async fn run(
             }
             Err(err) => diagnostic(&err.to_string()),
         }
+    }
+    // Exiting would cancel the summary for the next session. The reply is
+    // out already as text; the JSON record waits, since it reports the cost.
+    for problem in agent.finish_session_summary().await {
+        diagnostic(&problem);
+    }
+    if format == OutputFormat::Text {
         return status;
     }
     let (usage, cost) = agent.session_usage();

@@ -89,6 +89,9 @@ pub struct Settings {
     /// `[memory] enabled`: the model keeps notes in `.socium/memory` and
     /// each session starts with their index.
     pub(crate) memory: bool,
+    /// `[memory] session_summaries`: the conversation is summarized in the
+    /// background and the next new session starts with the summary.
+    pub(crate) session_summaries: bool,
     /// `[mcp.servers.<name>]`: MCP servers Socium starts on the host or
     /// connects to, in name order, the disabled ones left out.
     pub(crate) mcp_servers: Vec<McpServerSettings>,
@@ -544,6 +547,8 @@ struct RawFile {
 struct RawMemory {
     #[serde(default)]
     enabled: bool,
+    #[serde(default)]
+    session_summaries: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -916,6 +921,7 @@ impl Settings {
                 tools,
                 web_search,
                 memory: raw.memory.enabled,
+                session_summaries: raw.memory.session_summaries,
                 mcp_servers,
                 mcp_disabled,
                 source: None,
@@ -947,6 +953,12 @@ impl Settings {
         if self.memory {
             lines.push(
                 "memory.enabled = true: the model keeps notes in .socium/memory and asks before each change"
+                    .into(),
+            );
+        }
+        if self.session_summaries {
+            lines.push(
+                "memory.session_summaries = true: longer conversations are summarized with the compaction model, and the next new session starts with the summary"
                     .into(),
             );
         }
@@ -1673,8 +1685,12 @@ mod tests {
         let (off, _) = Settings::from_toml("", None).unwrap();
         assert!(!off.memory && off.summary().is_empty());
         let (on, _) = Settings::from_toml("[memory]\nenabled = true", None).unwrap();
-        assert!(on.memory);
+        assert!(on.memory && !on.session_summaries);
         assert!(on.summary()[0].contains(".socium/memory"));
+        let (summaries, _) =
+            Settings::from_toml("[memory]\nsession_summaries = true", None).unwrap();
+        assert!(!summaries.memory && summaries.session_summaries);
+        assert!(summaries.summary()[0].contains("session_summaries"));
     }
 
     #[test]
