@@ -118,6 +118,7 @@
               ++ lib.optionals pkgs.stdenv.isLinux [
                 (sandboxBackend pkgs)
                 pkgs.util-linux # setsid for detached-descendant enforcement tests
+                pkgs.xvfb # a display of their own for the desktop tests
                 # Toolchains the sandbox acceptance test runs.
                 pkgs.python3
                 pkgs.nodejs
@@ -189,6 +190,7 @@
             ++ lib.optionals pkgs.stdenv.isLinux [
               (sandboxBackend pkgs)
               pkgs.util-linux
+              pkgs.xvfb
               pkgs.python3
               pkgs.nodejs
             ];
