@@ -161,32 +161,63 @@ impl Desktop {
         }))
     }
 
-    /// Drags from `from` to `to` with the left button.
-    pub fn drag(&self, from: Point, to: Point, guard: &dyn Guard) -> Result<(), DesktopError> {
+    /// Drags along `path` with the left button while `modifiers` are down.
+    pub fn drag(
+        &self,
+        path: &[Point],
+        modifiers: Option<&Chord>,
+        guard: &dyn Guard,
+    ) -> Result<(), DesktopError> {
+        let [from, .., to] = *path else {
+            return Err(DesktopError::Invalid(
+                "A drag needs a start and an end".into(),
+            ));
+        };
+        if self.held.button.get().is_some() {
+            return Err(DesktopError::Invalid("A button is already down".into()));
+        }
         // Refused before anything is picked up.
         self.exclusively(|| {
             let target = self.receiver(Target::Point(to))?;
             check(&self.owner(target), guard, Access::Full)
         })?;
-        self.press_button(from, Button::Left, guard)?;
-        for step in 1..DRAG_STEPS {
-            pause(DRAG_STEP);
-            let along = |from: i32, to: i32| from + (to - from) * step / DRAG_STEPS;
-            let (x, y) = coordinates(Point {
-                x: along(from.x, to.x),
-                y: along(from.y, to.y),
-            })?;
-            // The window that took the press receives these, whatever lies
-            // under the pointer.
-            self.or_let_go(self.exclusively(|| {
-                proceed(guard)?;
-                self.point_to(x, y)
-            }))?;
+        let modifiers = self.modifier_keys(modifiers)?;
+        self.or_let_go(self.at(Target::Point(from), Access::Full, guard, |_| {
+            for code in &modifiers {
+                self.key_down(*code)?;
+            }
+            self.held.button.set(Some((Button::Left.code(), from)));
+            self.fake(BUTTON_PRESS_EVENT, Button::Left.code())
+        }))?;
+        let legs = i32::try_from(path.len() - 1).unwrap_or(i32::MAX);
+        let steps = (DRAG_STEPS / legs).max(1);
+        for leg in path.windows(2) {
+            for step in 1..=steps {
+                pause(DRAG_STEP);
+                let along = |from: i32, to: i32| from + (to - from) * step / steps;
+                // The window that took the press receives these, whatever
+                // lies under the pointer.
+                self.or_let_go(
+                    coordinates(Point {
+                        x: along(leg[0].x, leg[1].x),
+                        y: along(leg[0].y, leg[1].y),
+                    })
+                    .and_then(|(x, y)| {
+                        self.exclusively(|| {
+                            proceed(guard)?;
+                            self.point_to(x, y)
+                        })
+                    }),
+                )?;
+            }
         }
         pause(DRAG_STEP);
-        self.move_to(to, guard)?;
-        pause(DRAG_STEP);
-        self.release_button(to, guard)
+        self.release_button(to, guard)?;
+        self.or_let_go(modifiers.iter().rev().try_for_each(|code| {
+            self.fake(KEY_RELEASE_EVENT, *code)?;
+            self.held.keys.borrow_mut().pop();
+            Ok(())
+        }))
     }
 
     /// Turns the wheel: positive steps go right and down.
@@ -417,7 +448,12 @@ impl Desktop {
 
     /// A key the user holds would turn a letter into a shortcut.
     fn refuse_while_user_holds(&self, state: KeyButMask) -> Result<(), DesktopError> {
-        let keys = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+        let keys = if self.held.keys.borrow().is_empty() {
+            KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4
+        } else {
+            // Those of a drag, which are not the user's.
+            KeyButMask::default()
+        };
         let buttons = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
         let watched = if self.held.button.get().is_some() {
             keys

@@ -7,6 +7,7 @@ use crate::computer::x11::{
     AppWindow, Desktop, Selection, SelectionOwner, UserInput, UserInputWatch, parent_process,
 };
 use crate::computer::{Access, App, DesktopError, Guard, View};
+use crate::constants::COMPUTER_TOOL_NAME;
 use crate::control::TaskControl;
 use crate::conversation::{ImageRef, ToolContent, ToolDefinition};
 use crate::images::ImageStore;
@@ -28,7 +29,6 @@ mod tests;
 
 use apps::Catalog;
 
-pub(crate) const COMPUTER_TOOL_NAME: &str = "computer";
 pub(crate) const COMPUTER_APP_TOOL_NAME: &str = "computer_app";
 
 /// How long the user's own input must rest before the model's goes on.
@@ -395,19 +395,19 @@ impl Turn<'_> {
     ) -> Result<(), ToolError> {
         let interrupts = &self.session.interrupts;
         interrupts.arm(false);
-        let request = json!({
-            "workspace": self.call.workspace_root,
-            "tool_call_id": self.call.tool_use_id,
-            "arguments": self.call.input,
-            "reason": reason,
-            "permissions": format!("Outside the sandbox, on your desktop. {permissions}"),
-            "review": review,
-        });
         let tool = if self.call.input.get("actions").is_some() {
             COMPUTER_TOOL_NAME
         } else {
             COMPUTER_APP_TOOL_NAME
         };
+        let request = json!({
+            "workspace": self.call.workspace_root,
+            "tool_call_id": self.call.tool_use_id,
+            "arguments": crate::providers::computer::portable_input(tool, self.call.input),
+            "reason": reason,
+            "permissions": format!("Outside the sandbox, on your desktop. {permissions}"),
+            "review": review,
+        });
         let approved = self
             .call
             .control

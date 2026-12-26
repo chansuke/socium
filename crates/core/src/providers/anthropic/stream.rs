@@ -96,6 +96,9 @@ enum StreamContentBlockStart {
         name: String,
         #[serde(default)]
         input: Value,
+        /// Set on a call to a member of one of Anthropic's toolsets.
+        #[serde(default)]
+        toolset_name: Option<String>,
     },
     /// A block type this parser does not know, such as a server tool
     /// result. Its deltas are skipped and it is left out of the history.
@@ -155,6 +158,8 @@ struct ToolUseBlockState {
     name: String,
     initial_input: Value,
     input_json: String,
+    /// `name` is a member of the computer toolset.
+    computer_member: bool,
 }
 
 impl StreamingMessageBuilder {
@@ -324,6 +329,7 @@ impl StreamingMessageBuilder {
                     ContentBlock::RedactedThinking { data }
                 }
                 StreamingContentBlock::ToolUse(state) => {
+                    let mut invalid = None;
                     let input = if state.input_json.trim().is_empty() {
                         state.initial_input
                     } else {
@@ -332,19 +338,26 @@ impl StreamingMessageBuilder {
                         // as that call's error instead of failing the turn.
                         match serde_json::from_str::<Value>(&state.input_json) {
                             Ok(input) if input.is_object() => input,
-                            Ok(_) => {
-                                invalid_tool_inputs.push((
-                                    state.id.clone(),
-                                    "the input is not a JSON object".into(),
+                            parsed => {
+                                invalid = Some(parsed.err().map_or_else(
+                                    || "the input is not a JSON object".to_string(),
+                                    |err| err.to_string(),
                                 ));
-                                Value::Object(Default::default())
-                            }
-                            Err(err) => {
-                                invalid_tool_inputs.push((state.id.clone(), err.to_string()));
                                 Value::Object(Default::default())
                             }
                         }
                     };
+                    if state.computer_member {
+                        let id = crate::providers::computer::push_member(
+                            &mut content,
+                            state.id,
+                            &state.name,
+                            input,
+                        );
+                        invalid_tool_inputs.extend(invalid.map(|why| (id, why)));
+                        continue;
+                    }
+                    invalid_tool_inputs.extend(invalid.map(|why| (state.id.clone(), why)));
                     ContentBlock::ToolUse {
                         id: state.id,
                         name: state.name,
@@ -372,9 +385,18 @@ impl StreamingMessageBuilder {
             StreamContentBlockStart::Text { .. } => Some(BlockKind::Text),
             StreamContentBlockStart::Thinking { .. }
             | StreamContentBlockStart::RedactedThinking { .. } => Some(BlockKind::Thinking),
-            StreamContentBlockStart::ToolUse { id, name, .. } => Some(BlockKind::ToolUse {
+            StreamContentBlockStart::ToolUse {
+                id,
+                name,
+                toolset_name,
+                ..
+            } => Some(BlockKind::ToolUse {
                 id: id.clone(),
-                name: name.clone(),
+                name: if is_computer(toolset_name.as_deref()) {
+                    crate::constants::COMPUTER_TOOL_NAME.into()
+                } else {
+                    name.clone()
+                },
             }),
             StreamContentBlockStart::Unknown => None,
         };
@@ -418,14 +440,18 @@ impl StreamingMessageBuilder {
             StreamContentBlockStart::RedactedThinking { data } => {
                 StreamingContentBlock::RedactedThinking(data)
             }
-            StreamContentBlockStart::ToolUse { id, name, input } => {
-                StreamingContentBlock::ToolUse(ToolUseBlockState {
-                    id,
-                    name,
-                    initial_input: input,
-                    input_json: String::new(),
-                })
-            }
+            StreamContentBlockStart::ToolUse {
+                id,
+                name,
+                input,
+                toolset_name,
+            } => StreamingContentBlock::ToolUse(ToolUseBlockState {
+                id,
+                name,
+                initial_input: input,
+                input_json: String::new(),
+                computer_member: is_computer(toolset_name.as_deref()),
+            }),
             StreamContentBlockStart::Unknown => StreamingContentBlock::Ignored,
         };
         self.blocks[index] = Some(block);
@@ -485,6 +511,10 @@ impl StreamingMessageBuilder {
 
         Ok(())
     }
+}
+
+fn is_computer(toolset_name: Option<&str>) -> bool {
+    toolset_name == Some(crate::providers::computer::TOOLSET_NAME)
 }
 
 fn ensure_block_capacity(blocks: &mut Vec<Option<StreamingContentBlock>>, index: usize) {
@@ -560,6 +590,53 @@ mod tests {
         assert!(
             matches!(&b.finish().unwrap().content[0], ContentBlock::ToolUse {input,..} if input["patch"] == "test")
         );
+    }
+    #[test]
+    fn calls_to_the_computer_toolset_in_a_row_become_one_call() {
+        let mut b = start();
+        let mut started = Vec::new();
+        for (index, (id, name, input)) in [
+            ("t1", "left_click", r#"{"coordinate":[5,6]}"#),
+            ("t2", "type", r#"{"text":"#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for event in [
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"toolset_name":"computer","input":{}}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input}}),
+                json!({"type":"content_block_stop","index":index}),
+            ] {
+                b.apply_event(&event.to_string(), &mut |event| {
+                    if let ProviderEvent::BlockStarted {
+                        kind: BlockKind::ToolUse { name, .. },
+                        ..
+                    } = event
+                    {
+                        started.push(name);
+                    }
+                })
+                .unwrap();
+            }
+        }
+        apply(
+            &mut b,
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        )
+        .unwrap();
+        apply(&mut b, json!({"type":"message_stop"})).unwrap();
+        assert_eq!(started, ["computer", "computer"]);
+        let reply = b.finish().unwrap();
+        let [ContentBlock::ToolUse { id, name, input }] = &reply.content[..] else {
+            panic!("one call");
+        };
+        assert_eq!((id.as_str(), name.as_str()), ("t1", "computer"));
+        assert_eq!(
+            input["actions"],
+            json!([{"action":"left_click","coordinate":[5,6]}, {"action":"type"}])
+        );
+        // One cut input keeps the whole batch from running.
+        assert_eq!(reply.invalid_tool_inputs[0].0, "t1");
     }
     #[test]
     fn eof_and_token_limit_never_release_tool_calls() {

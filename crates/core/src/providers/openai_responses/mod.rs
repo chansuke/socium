@@ -9,12 +9,14 @@ mod stream;
 use crate::conversation::{AgentMessageRequest, ContentBlock, Message, MessageContent, Role};
 use crate::models::{ModelConfig, ModelFeatures, ProviderConfig};
 use crate::providers::anthropic::request_options::RequestOptions;
+use crate::providers::computer::{OpenAiCall, is_openai_call, openai_calls, portable_input};
 use crate::providers::error::{ProviderError, api_error};
 use crate::providers::sse::read_events;
 use crate::providers::{
     Provider, ProviderCapabilities, ProviderEvent, ProviderKind, ProviderResponse, bearer,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use stream::ResponsesStreamBuilder;
 
@@ -130,13 +132,21 @@ fn request_body(
     options: &RequestOptions,
 ) -> Result<Value, ProviderError> {
     let mut input = Vec::new();
+    let computer_calls = if features.computer_use {
+        openai_calls(request)
+    } else {
+        HashMap::new()
+    };
     for message in request.messages {
-        append_items(&mut input, message, request);
+        append_items(&mut input, message, request, &computer_calls);
     }
     let tools = request
         .tools
         .iter()
         .map(|custom| {
+            if features.computer_use && custom.name == crate::constants::COMPUTER_TOOL_NAME {
+                return json!({"type": "computer"});
+            }
             json!({
                 "type": "function",
                 "name": custom.name,
@@ -177,7 +187,12 @@ fn request_body(
 /// Appends one history message as Responses input items. Thinking is sent
 /// only when it holds a reasoning item from this wire; an Anthropic
 /// signature is meaningless here.
-fn append_items(items: &mut Vec<Value>, message: &Message, request: &AgentMessageRequest<'_>) {
+fn append_items(
+    items: &mut Vec<Value>,
+    message: &Message,
+    request: &AgentMessageRequest<'_>,
+    computer_calls: &HashMap<&str, OpenAiCall>,
+) {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -204,8 +219,14 @@ fn append_items(items: &mut Vec<Value>, message: &Message, request: &AgentMessag
             } else {
                 "final_answer"
             };
+            // Reasoning goes back only with the very item it led to.
+            let rewritten = blocks.iter().any(|block| {
+                matches!(block, ContentBlock::ToolUse { id, input, .. }
+                    if is_openai_call(input) && !computer_calls.contains_key(id.as_str()))
+            });
             for block in blocks {
                 match block {
+                    ContentBlock::Thinking { .. } if rewritten => {}
                     ContentBlock::Thinking { signature, .. } => {
                         if let Some(item) = replayable_reasoning(signature) {
                             items.push(item);
@@ -214,12 +235,17 @@ fn append_items(items: &mut Vec<Value>, message: &Message, request: &AgentMessag
                     ContentBlock::Text { text } if !text.is_empty() => {
                         items.push(assistant_message(text, phase));
                     }
-                    ContentBlock::ToolUse { id, name, input } => items.push(json!({
-                        "type": "function_call",
-                        "call_id": id,
-                        "name": name,
-                        "arguments": input.to_string(),
-                    })),
+                    ContentBlock::ToolUse { id, name, input } => {
+                        items.push(match computer_calls.get(id.as_str()) {
+                            Some(call) => call.item.clone(),
+                            None => json!({
+                                "type": "function_call",
+                                "call_id": id,
+                                "name": name,
+                                "arguments": portable_input(name, input).to_string(),
+                            }),
+                        });
+                    }
                     ContentBlock::Text { .. }
                     | ContentBlock::RedactedThinking { .. }
                     | ContentBlock::ToolResult { .. } => {}
@@ -230,6 +256,13 @@ fn append_items(items: &mut Vec<Value>, message: &Message, request: &AgentMessag
             let mut text = Vec::new();
             for block in blocks {
                 match block {
+                    ContentBlock::ToolResult { tool_use_id, .. }
+                        if computer_calls.contains_key(tool_use_id.as_str()) =>
+                    {
+                        let call = &computer_calls[tool_use_id.as_str()];
+                        items.push(call.output.clone());
+                        text.push(call.report.as_str());
+                    }
                     ContentBlock::ToolResult {
                         tool_use_id,
                         content,
@@ -335,7 +368,7 @@ features = ["effort"]
         let request = AgentMessageRequest::new("m", 10, messages, &[]);
         let mut items = Vec::new();
         for message in messages {
-            append_items(&mut items, message, &request);
+            append_items(&mut items, message, &request, &HashMap::new());
         }
         items
     }
@@ -392,6 +425,74 @@ features = ["effort"]
         let body =
             request_body(&request, reasoning_features(), &RequestOptions::default()).unwrap();
         assert_eq!(body["reasoning"], json!({"summary": "auto"}));
+    }
+
+    #[test]
+    fn a_computer_call_goes_back_as_it_came_with_a_picture_and_a_report() {
+        let item = json!({
+            "type": "computer_call", "id": "cu_1", "call_id": "call_1", "status": "completed",
+            "pending_safety_checks": [], "actions": [{"type": "screenshot"}],
+        });
+        let image = crate::conversation::ImageRef {
+            file: "a".into(),
+            media_type: "image/png".into(),
+            width: 10,
+            height: 10,
+            bytes: 1,
+        };
+        let mut images = crate::conversation::LoadedImages::default();
+        images.insert(&image, "data".into());
+        let messages = [
+            Message::assistant_blocks(vec![
+                ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: replayed_reasoning(),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_1".into(),
+                    name: "computer".into(),
+                    input: crate::providers::computer::from_openai(&item),
+                },
+            ]),
+            Message::user_blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: crate::conversation::ToolContent::with_images("Gray".into(), vec![image]),
+                is_error: None,
+            }]),
+        ];
+        let tools = crate::desktop::tool_definitions();
+        let sent = |computer_use, images: &crate::conversation::LoadedImages| {
+            let features = ModelFeatures {
+                computer_use,
+                ..reasoning_features()
+            };
+            let request = AgentMessageRequest::new("m", 10, &messages, &tools).with_images(images);
+            request_body(&request, features, &RequestOptions::default()).unwrap()
+        };
+        let body = sent(true, &images);
+        assert_eq!(body["tools"][0], json!({"type": "computer"}));
+        assert_eq!(body["input"][0]["type"], "reasoning");
+        assert_eq!(body["input"][1], item);
+        assert_eq!(
+            body["input"][2]["output"]["image_url"],
+            "data:image/png;base64,data"
+        );
+        let report = body["input"][3]["content"].as_str().unwrap();
+        assert!(report.contains("not written by the user") && report.ends_with("Gray"));
+
+        // Without the feature, or a picture, it is an ordinary function's,
+        // and the reasoning that led to the item is left out.
+        for body in [
+            sent(false, &images),
+            sent(true, &crate::conversation::LoadedImages::default()),
+        ] {
+            assert_eq!(body["input"][0]["type"], "function_call");
+            assert_eq!(
+                body["input"][0]["arguments"],
+                r#"{"actions":[{"action":"screenshot"}]}"#
+            );
+            assert_eq!(body["input"][1]["type"], "function_call_output");
+        }
     }
 
     #[test]

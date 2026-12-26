@@ -211,7 +211,11 @@ fn append_message(
                     ContentBlock::ToolUse { id, name, input } => Some(json!({
                         "id": id,
                         "type": "function",
-                        "function": {"name": name, "arguments": input.to_string()},
+                        "function": {
+                            "name": name,
+                            "arguments": crate::providers::computer::portable_input(name, input)
+                                .to_string(),
+                        },
                     })),
                     _ => None,
                 })

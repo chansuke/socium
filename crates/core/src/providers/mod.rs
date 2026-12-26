@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub(crate) mod computer;
 pub mod error;
 pub(crate) mod google;
 pub(crate) mod openai_chat;

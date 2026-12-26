@@ -145,6 +145,8 @@ pub(crate) enum ContentBlock {
 pub(crate) struct ToolContent {
     text: String,
     images: Vec<ImageRef>,
+    /// Set when a list of actions failed: how many succeeded before.
+    completed: Option<usize>,
 }
 
 /// An image a tool returned, kept in a file of the session (ADR 26).
@@ -182,6 +184,7 @@ enum SavedToolContent {
 enum SavedToolPart {
     Text { text: String },
     Image(ImageRef),
+    Stopped { completed: usize },
 }
 
 impl From<SavedToolContent> for ToolContent {
@@ -194,6 +197,9 @@ impl From<SavedToolContent> for ToolContent {
                     match part {
                         SavedToolPart::Text { text } => content.text.push_str(&text),
                         SavedToolPart::Image(image) => content.images.push(image),
+                        SavedToolPart::Stopped { completed } => {
+                            content.completed = Some(completed);
+                        }
                     }
                 }
             }
@@ -204,13 +210,17 @@ impl From<SavedToolContent> for ToolContent {
 
 impl From<ToolContent> for SavedToolContent {
     fn from(content: ToolContent) -> Self {
-        if content.images.is_empty() {
+        if content.images.is_empty() && content.completed.is_none() {
             return Self::Text(content.text);
         }
+        let stopped = content
+            .completed
+            .map(|completed| SavedToolPart::Stopped { completed });
         let text = SavedToolPart::Text { text: content.text };
         Self::Parts(
             std::iter::once(text)
                 .chain(content.images.into_iter().map(SavedToolPart::Image))
+                .chain(stopped)
                 .collect(),
         )
     }
@@ -220,7 +230,7 @@ impl From<String> for ToolContent {
     fn from(text: String) -> Self {
         Self {
             text,
-            images: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -259,7 +269,25 @@ impl PartialEq<&str> for ToolContent {
 
 impl ToolContent {
     pub(crate) fn with_images(text: String, images: Vec<ImageRef>) -> Self {
-        Self { text, images }
+        Self {
+            text,
+            images,
+            completed: None,
+        }
+    }
+
+    /// Marks the result of a list of actions that failed after `completed`
+    /// of them.
+    pub(crate) fn stopped_after(self, completed: usize) -> Self {
+        Self {
+            completed: Some(completed),
+            ..self
+        }
+    }
+
+    /// How many actions succeeded, when a later one failed.
+    pub(crate) fn completed(&self) -> Option<usize> {
+        self.completed
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -545,6 +573,15 @@ mod tests {
             matches!(&block, ContentBlock::ToolResult { content, .. } if *content == "Path: a.rs")
         );
         assert_eq!(serde_json::to_value(&block).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_result_that_stopped_part_way_keeps_how_far_it_got() {
+        let content = ToolContent::from("failed").stopped_after(2);
+        let saved = serde_json::to_string(&content).unwrap();
+        let read: ToolContent = serde_json::from_str(&saved).unwrap();
+        assert_eq!(read, content);
+        assert_eq!(read.completed(), Some(2));
     }
 
     #[test]

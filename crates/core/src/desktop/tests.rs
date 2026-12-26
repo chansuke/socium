@@ -89,7 +89,11 @@ impl Session {
                 }
             },
         );
-        (result.map_err(|err| err.to_string()), asked)
+        let result = match result {
+            Ok(content) if content.completed().is_some() => Err(content.to_string()),
+            result => result.map_err(|err| err.to_string()),
+        };
+        (result, asked)
     }
 
     fn act(
@@ -177,6 +181,49 @@ fn an_application_is_used_only_after_the_user_allowed_it() {
     // The other application stays hidden.
     assert!(done.unwrap().as_str().contains("not allowed: Mail"));
     assert_eq!(app.buttons().len(), 4);
+}
+
+#[test]
+fn a_providers_safety_check_is_asked_before_anything_runs() {
+    let session = Session::start(ComputerSettings::default());
+    let app = session.server.app("Editor", rect(0, 0, 100, 100), 0);
+    session
+        .act(json!([click(50, 50)]), AllowForSession)
+        .0
+        .unwrap();
+    assert_eq!(app.buttons().len(), 2);
+    let input = crate::providers::computer::from_openai(&json!({
+        "type": "computer_call",
+        "pending_safety_checks": [{"id": "sc_1", "code": "x", "message": "This sends money"}],
+        "actions": [{"type": "click", "button": "left", "x": 50, "y": 50}],
+    }));
+    let (refused, asked) = session.call(COMPUTER_TOOL_NAME, input.clone(), || Deny);
+    assert!(refused.unwrap_err().starts_with("Denied"));
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("This sends money"), "{}", asked[0]);
+    assert!(app.buttons().is_empty());
+    let (done, asked) = session.call(COMPUTER_TOOL_NAME, input, || AllowOnce);
+    done.unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(app.buttons().len(), 2);
+}
+
+#[test]
+fn a_click_without_a_place_is_made_where_the_pointer_is() {
+    let session = Session::start(ComputerSettings::default());
+    let app = session.server.app("Editor", rect(0, 0, 100, 100), 0);
+    let actions = json!([
+        {"action": "mouse_move", "coordinate": [50, 50]},
+        {"action": "left_click"},
+        {"action": "left_mouse_down"},
+        {"action": "mouse_move", "coordinate": [60, 60]},
+        {"action": "left_mouse_up"},
+    ]);
+    session.act(actions, AllowOnce).0.unwrap();
+    assert_eq!(app.buttons().len(), 4);
+    let screen = json!({"action": "switch_screen", "screen": 9});
+    let (missing, _) = session.call(COMPUTER_APP_TOOL_NAME, screen, || Deny);
+    assert!(missing.unwrap_err().contains("There are"));
 }
 
 #[test]
