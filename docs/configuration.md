@@ -541,6 +541,31 @@ came from. A session you resume has its own history and gets none.
 written, so the last part of a conversation may be missing from it.
 `socium -p` waits for it after the reply; Ctrl-C ends the wait.
 
+## Desktop control
+
+```toml
+[computer]
+enabled = true
+allow_apps = ["org.gnome.TextEditor"]
+deny_apps = ["Slack", "/usr/bin/seahorse"]
+```
+
+`enabled` only allows desktop control to be turned on; `/computer` or
+`--computer` turns it on for a session. It needs Linux with an X11 session (not
+Wayland) and a model with the `vision` feature. See
+[using the desktop](usage.md#desktop-control).
+
+An application is named by the path or file name of its program, or by its
+name or ID in the desktop's menu, whatever the case.
+
+- `allow_apps` are used without asking, as far as their kind allows. What a
+  window calls itself does not count here. A bare name covers only programs
+  that root installed, so for one in your home directory give the full path.
+  A program that runs other programs, such as Python, always asks.
+- `deny_apps` are refused without asking and stay gray in screenshots. Here
+  what a window calls itself counts too, and `deny_apps` wins over
+  `allow_apps`.
+
 ## Subagent types
 
 Define your own subagent types in `~/.config/socium/agents/*.md` (or

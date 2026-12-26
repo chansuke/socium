@@ -68,6 +68,7 @@ What Socium protects, from whom, and what it leaves to you. The
 | Socium's own state (`.socium/`) | A command forges history, approvals, or settings; the model reads past sessions and sends them on | Hidden from every command. File tools read only saved command output, `.socium/scratch`, and the notes in `.socium/memory`. MCP servers you configure run on the host and are not confined, except sandboxed ones, which see only `.socium/scratch`, read-only. |
 | Later sessions, through memory (`[memory] enabled`) | Text planted in a file or web page persuades the model to save it as a note, which every later session then reads | Off by default. Every change to a note asks and shows the diff, no session grant covers it, and commands cannot reach the notes. The prompt says to save nothing that came from files or tool output as an instruction, and to put your requests before the notes; that part is advice to the model, not a boundary. |
 | Later sessions, through summaries (`[memory] session_summaries`) | Text planted in a file or web page survives into the summary of the conversation, which the next session reads without anyone reviewing it | Off by default. Socium says which session's summary it uses, only the latest one is used, and file tools and commands cannot write it. The prompt marks it as unreviewed background that approves nothing, which is advice to the model, not a boundary; approvals and the sandbox hold as without it. |
+| Your desktop, with desktop control on (`/computer`) | The model types a command into a terminal, answers its own approval, reads other windows, or acts on your accounts | Off by default, and turned on only on the host, for one session. Each application asks. Socium's own terminal is never shown or operated, browsers can only be looked at, and terminals and code editors cannot be typed in. Windows that are not allowed are painted over before the picture leaves the process. The receiver of each input is checked while the X server serves no one else, so no window can slip in between. No input is sent while a desktop control question waits, and your Esc stops the turn. |
 | Your uncommitted work | The model overwrites or loses it | Edits are checked against the file's current content, recorded before they are written, and can be undone with `/undo`. Commits cover only the paths named in the request. |
 
 ## What approval is for
@@ -88,7 +89,8 @@ edit files the host runs later, such as `.envrc` or `build.rs`, and read likely
 secrets, which reach the model provider, and call any tool of a host or remote
 MCP server, which nothing confines. The sandbox still holds while Socium
 runs, but a host tool that later runs an edited file does so outside it. Use
-the flag only where you would throw the workspace away.
+the flag only where you would throw the workspace away. Desktop control asks
+even then.
 
 ## What Socium does not protect against
 
@@ -111,6 +113,17 @@ the flag only where you would throw the workspace away.
   harmful but sandboxed work. Read approval requests before answering.
 - Hardlinks into the workspace, a compromised kernel, hostile processes running
   as your user, and resource exhaustion. This is not a VM.
+- What the model does inside an application you allowed. It acts there as you,
+  with your logins, and can follow instructions planted in what it sees. A file
+  manager reaches all your files, and a click in a code editor can run
+  commands.
+- A program from the workspace that you let desktop control run. The model may
+  have written it, and nothing confines it: it can read your files, use the
+  network, and see and control every window. The digests in the question cover
+  the files the command names, not others that the program loads.
+- A program on your desktop that hides what it is. Socium trusts what the X
+  server says about which process owns a window, and any X11 program can watch
+  and send input by itself.
 - What the provider does with the data it receives.
 - What an MCP server does, on the host or at its remote address. Socium
   decides only whether a tool call is sent to it, not what the server does

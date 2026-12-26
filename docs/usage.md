@@ -206,6 +206,40 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
 See the [reliability and recovery guide](daily-reliability.md) for storage
 limits, editing guarantees, migration, and recovery procedures.
 
+## Desktop control
+
+With `enabled = true` under `[computer]` in `config.toml`, `/computer` lets the
+model see and operate applications on your X11 desktop until you type
+`/computer off` or quit. `socium --computer` starts with it on. Subagents and
+`socium -p` never get it.
+
+The model asks before it uses an application. **Allow once** covers one call,
+which may hold several actions; allowing it for the session covers that
+application until Socium exits or desktop control is turned off. An application
+the model opens, or runs, is allowed for the session with that answer.
+`--dangerously-skip-permissions` does not skip these questions.
+
+- The model may only look at browsers. In terminals and code editors it
+  left-clicks and scrolls, but cannot type.
+- Every window it may not use, and your wallpaper, is gray in its screenshots.
+  The result names those applications.
+- The terminal Socium runs in is always gray and takes no input. When Socium
+  cannot tell which it is, as inside tmux, that goes for every terminal.
+- It can start a graphical program from the workspace to try it. This runs
+  outside the sandbox, so it asks every time and shows the whole command. The
+  program ends when desktop control does.
+- Pasting asks when the clipboard comes from an application you have not
+  allowed.
+
+Press Esc in any window to stop the turn. When you move the mouse or type
+anything else, the remaining actions are dropped, and the model waits until you
+have rested for a second. It shares the one pointer and focus with you, so it
+cannot work in the background. One session on the machine can use the desktop
+at a time.
+
+Screenshots are kept in the session's directory under `.socium/` and are sent
+to the model provider.
+
 ## MCP servers
 
 `/mcp` lists every MCP server of `config.toml`, one line each: its name,
