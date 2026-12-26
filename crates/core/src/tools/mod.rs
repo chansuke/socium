@@ -528,6 +528,27 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_note_is_not_written_when_no_one_can_approve_it() {
+        let workspace = make_temp_dir("memory_headless");
+        crate::state::memory_dir(workspace.path()).unwrap();
+        let result = run_tool_call(
+            workspace.path(),
+            "call",
+            crate::constants::TEXT_EDITOR_TOOL_NAME,
+            &json!({"command": "create", "path": ".socium/memory/MEMORY.md", "file_text": "- a\n"}),
+        );
+        let ContentBlock::ToolResult {
+            content, is_error, ..
+        } = result
+        else {
+            panic!("expected tool_result");
+        };
+        assert_eq!(is_error, Some(true));
+        assert!(content.contains("No setting allows it"), "{content}");
+        assert!(!workspace.path().join(".socium/memory/MEMORY.md").exists());
+    }
+
+    #[test]
     fn an_mcp_tool_runs_when_allowed_and_asks_otherwise() {
         use crate::mcp::tests::{connect_fake, fake_settings};
         let (registry, _) = connect_fake(&[fake_settings("fake", "", &["echo"])]);

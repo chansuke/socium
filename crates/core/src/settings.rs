@@ -86,6 +86,9 @@ pub struct Settings {
     /// The `web_search` tool, which sends the model's queries to DeepSeek's
     /// paid Search API; `None` unless the user turned it on.
     pub(crate) web_search: Option<WebSearchSettings>,
+    /// `[memory] enabled`: the model keeps notes in `.socium/memory` and
+    /// each session starts with their index.
+    pub(crate) memory: bool,
     /// `[mcp.servers.<name>]`: MCP servers Socium starts on the host or
     /// connects to, in name order, the disabled ones left out.
     pub(crate) mcp_servers: Vec<McpServerSettings>,
@@ -531,7 +534,16 @@ struct RawFile {
     #[serde(default)]
     web_search: RawWebSearch,
     #[serde(default)]
+    memory: RawMemory,
+    #[serde(default)]
     mcp: RawMcp,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawMemory {
+    #[serde(default)]
+    enabled: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -903,6 +915,7 @@ impl Settings {
                 approval,
                 tools,
                 web_search,
+                memory: raw.memory.enabled,
                 mcp_servers,
                 mcp_disabled,
                 source: None,
@@ -930,6 +943,12 @@ impl Settings {
                 self.tools.name(),
                 self.tools.tools().join(", ")
             ));
+        }
+        if self.memory {
+            lines.push(
+                "memory.enabled = true: the model keeps notes in .socium/memory and asks before each change"
+                    .into(),
+            );
         }
         for server in &self.mcp_servers {
             lines.push(match &server.transport {
@@ -1648,6 +1667,15 @@ impl ToolProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_off_unless_turned_on_and_startup_says_so() {
+        let (off, _) = Settings::from_toml("", None).unwrap();
+        assert!(!off.memory && off.summary().is_empty());
+        let (on, _) = Settings::from_toml("[memory]\nenabled = true", None).unwrap();
+        assert!(on.memory);
+        assert!(on.summary()[0].contains(".socium/memory"));
+    }
 
     #[test]
     fn web_search_is_off_unless_turned_on_and_keeps_keys_off_plain_http() {

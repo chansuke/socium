@@ -78,6 +78,14 @@ where
                 };
                 let request = serde_json::json!({"workspace":workspace_root,"tool_call_id":tool_use_id,"arguments":input,"review":ask.review,"permissions":permissions,"reason":ask.reason});
                 if !control.is_interactive() {
+                    // Commits and memory notes: no rule or grant covers them.
+                    if mcp_target.is_none() && name != "run_command" && ask.grant.is_none() {
+                        return Err(format!(
+                            "Needs approval, but no one can answer here: {} No setting allows it; run it from the TUI.",
+                            ask.reason
+                        )
+                        .into());
+                    }
                     let rule = match &mcp_target {
                         Some(target) => format!(
                             "by adding \"{}\" to allow under [mcp.servers.{}]",

@@ -26,6 +26,7 @@ read [Using Socium](usage.md) for how each feature behaves.
 | Compaction | `/compact`, or automatically when the history reaches the threshold or the context fills | `crates/core/src/agent/compaction.rs`, `crates/core/src/agent/context.rs`, `crates/core/src/state.rs` | `crates/tui/scenarios/compaction.toml`, `compaction_threshold_uses_the_lowest_of_model_default_and_ratio`, `the_current_request_survives_every_compaction_of_its_turn_and_a_restart`, `a_turn_compacts_at_the_threshold_long_before_a_large_window_fills` |
 | Instruction files | `AGENTS.md` in the workspace | `crates/core/src/instructions.rs` | `agents_md_and_exposed_directories_are_added` |
 | Web search | Turned on in `config.toml` | `crates/core/src/tools/web_search.rs` | `results_come_back_with_their_sources_and_the_query_as_written` |
+| Memory | Turned on in `config.toml` | `crates/core/src/instructions.rs`, `crates/core/src/approval.rs` | `the_memory_index_is_read_when_a_session_starts` |
 | Token use and cost | The footer | `crates/core/src/usage.rs` | `rounds_add_up_per_model_including_subagents` |
 | `socium -p` | One turn without the TUI, as text or JSON lines | `crates/tui/src/cli.rs`, `crates/tui/src/headless.rs` | `an_interrupt_cancels_the_turn_and_still_reports_it` |
 | Configuration | `config.toml` and `models.toml` | `crates/core/src/settings.rs`, `crates/core/src/models.rs` | `the_example_file_is_valid` |

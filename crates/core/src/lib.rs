@@ -293,6 +293,10 @@ pub struct AgentService {
     system_prompt: String,
     /// The framed instruction file alone, which subagents also get.
     project_instructions: Option<String>,
+    /// How to keep notes and the index of those kept, when the user turned
+    /// `memory` on. Read when a session starts, not every turn, so saving a
+    /// note does not change the prompt and lose the prompt cache.
+    memory: Option<String>,
     /// DeepSeek search, when the user turned `web_search` on and its key is
     /// set.
     web_search: Option<crate::tools::web_search::WebSearch>,
@@ -578,6 +582,7 @@ impl AgentService {
             system_prompt: String::new(),
             project_instructions: None,
             instructions_problem: None,
+            memory: None,
             web_search: None,
             sandbox: SandboxCheck::Passed,
             mcp: McpStartup::Ready(None),
@@ -765,12 +770,26 @@ impl AgentService {
         self.apply_model_limits();
     }
 
-    /// Rebuilds the system prompt from the settings and the project's
-    /// instruction file. A file that cannot be used is reported, not fatal.
+    /// Rebuilds the system prompt from the settings, the project's
+    /// instruction file and the memory index. A file that cannot be used is
+    /// reported, not fatal.
     fn refresh_system_prompt(&mut self) {
+        if let Err(warning) = self.read_memory() {
+            self.warnings.push(warning);
+        }
         if let Err(warning) = self.read_instructions() {
             self.warnings.push(warning);
         }
+    }
+
+    /// Reads the memory index for a session that starts now. The next
+    /// `read_instructions`, before each turn, puts it in the prompt.
+    fn read_memory(&mut self) -> Result<(), String> {
+        self.memory = None;
+        if self.settings.memory {
+            self.memory = Some(instructions::memory_section(&self.workspace_root)?);
+        }
+        Ok(())
     }
 
     /// Reads the root's instruction file again and rebuilds the system
@@ -785,6 +804,9 @@ impl AgentService {
             &self.settings,
             self.project_instructions.as_deref(),
         );
+        if let Some(memory) = &self.memory {
+            self.system_prompt.push_str(memory);
+        }
         found.map(drop)
     }
 
@@ -1493,6 +1515,9 @@ impl AgentService {
         self.summary_state = ConversationSummaryState::default();
         self.last_measured_usage = None;
         *self.session_usage.lock().unwrap_or_else(|e| e.into_inner()) = SessionUsage::default();
+        if let Err(warning) = self.read_memory() {
+            self.warnings.push(warning);
+        }
         Ok(())
     }
 
@@ -1603,6 +1628,7 @@ impl AgentService {
             self.last_measured_usage = previous_usage;
             return Err(err.into());
         }
+        warnings.extend(self.read_memory().err());
         let needs_compaction = match self.history_pressure()? {
             Some((history, budget)) => {
                 warnings.push(format!(
@@ -2297,6 +2323,41 @@ mod tests {
             notes.iter().any(|n| n.contains("instruction file changed")),
             "{notes:?}"
         );
+    }
+
+    /// A note saved during a session reaches the prompt of the next one, so
+    /// the running session keeps its prompt cache.
+    #[tokio::test]
+    async fn the_memory_index_is_read_when_a_session_starts() {
+        let workspace = make_temp_dir("memory_index");
+        let root = workspace.path();
+        let provider = ScriptedProvider::new(vec![
+            Ok(text_provider_response("one", None)),
+            Ok(text_provider_response("two", None)),
+            Ok(text_provider_response("three", None)),
+        ]);
+        let requests = provider.recorded_requests.clone();
+        let mut service = service_with_scripted_provider(root, provider, Vec::new(), None);
+        assert!(!service.system_prompt.contains("memory"));
+        assert!(!root.join(".socium/memory").exists());
+        let (settings, _) = crate::Settings::from_toml("[memory]\nenabled = true", None).unwrap();
+        service.install_settings(settings);
+
+        service.submit("first".into()).await.unwrap();
+        std::fs::write(
+            root.join(".socium/memory/MEMORY.md"),
+            "- pnpm.md: use pnpm\n",
+        )
+        .unwrap();
+        service.submit("second".into()).await.unwrap();
+        service.clear().unwrap();
+        service.submit("third".into()).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let system = |index: usize| requests[index]["system"].as_str().unwrap().to_string();
+        assert!(system(0).contains("<memory_index>\n(empty)\n"));
+        assert_eq!(system(0), system(1));
+        assert!(system(2).contains("- pnpm.md: use pnpm"), "{}", system(2));
     }
 
     /// The prompt cache reuses a request's leading bytes, so every round
