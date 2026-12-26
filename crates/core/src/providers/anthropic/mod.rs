@@ -1,7 +1,7 @@
 pub(crate) mod request_options;
 mod stream;
 
-use crate::conversation::AgentMessageRequest;
+use crate::conversation::{AgentMessageRequest, ContentBlock, MessageContent};
 use crate::models::{AuthScheme, ModelConfig, ModelFeatures, ProviderConfig};
 use crate::providers::error::{ProviderError, api_error};
 use crate::providers::sse::read_events;
@@ -89,6 +89,7 @@ impl AnthropicProvider {
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
         let mut body = serde_json::to_value(request)?;
         body["stream"] = Value::Bool(true);
+        place_images(&mut body, request);
         if self.features.anthropic_text_editor {
             native_text_editor(&mut body);
         }
@@ -180,6 +181,35 @@ impl Provider for AnthropicProvider {
             streamed_text,
             usage,
         })
+    }
+}
+
+/// Replaces each result that refers to images, which `body` holds as it is
+/// saved, with its text and the images themselves.
+fn place_images(body: &mut Value, request: &AgentMessageRequest<'_>) {
+    for (index, message) in request.messages.iter().enumerate() {
+        let MessageContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        for (at, block) in blocks.iter().enumerate() {
+            let ContentBlock::ToolResult { content, .. } = block else {
+                continue;
+            };
+            if content.images().is_empty() {
+                continue;
+            }
+            // The API refuses an empty text block.
+            let text = (!content.as_str().is_empty())
+                .then(|| serde_json::json!({"type": "text", "text": content.as_str()}));
+            let images = request.sendable_images(content).map(|(image, data)| {
+                serde_json::json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": image.media_type, "data": data},
+                })
+            });
+            body["messages"][index]["content"][at]["content"] =
+                text.into_iter().chain(images).collect();
+        }
     }
 }
 

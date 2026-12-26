@@ -2139,6 +2139,7 @@ pub(crate) mod tests {
                 &crate::TaskControl::default(),
             )
             .expect("offered")
+            .map(|output| output.into_text(|_| Err("not expected".into())))
             .map_err(|err| err.to_string())
     }
 

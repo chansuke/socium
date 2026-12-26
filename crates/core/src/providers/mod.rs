@@ -195,6 +195,11 @@ pub(crate) fn stop_reason_allows_release(
     }
 }
 
+/// An image as the `data:` URL the OpenAI wires take.
+pub(crate) fn data_url(image: &crate::conversation::ImageRef, data: &str) -> String {
+    format!("data:{};base64,{data}", image.media_type)
+}
+
 /// `Authorization: Bearer <key>`, marked sensitive so it is never logged.
 pub(crate) fn bearer(api_key: &str) -> Result<reqwest::header::HeaderValue, ProviderError> {
     let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
@@ -288,6 +293,102 @@ mod tests {
             events.push("data: [DONE]\n\n".into());
         }
         events
+    }
+
+    /// What `wire` sends for a tool result with one image.
+    async fn sent_with_an_image(wire: &str) -> serde_json::Value {
+        use crate::conversation::{ContentBlock, ImageRef, LoadedImages, ToolContent};
+        let image = ImageRef {
+            file: "0a.png".into(),
+            media_type: "image/png".into(),
+            width: 4,
+            height: 4,
+            bytes: 3,
+        };
+        let mut loaded = LoadedImages::default();
+        loaded.insert(&image, "QUJD".into());
+        let messages = [
+            Message::user_text("look".into()),
+            Message::assistant_blocks(vec![ContentBlock::ToolUse {
+                id: "call_1".into(),
+                name: "shot".into(),
+                input: json!({}),
+            }]),
+            Message::user_blocks(vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: ToolContent::with_images("a chart".into(), vec![image]),
+                    is_error: None,
+                },
+                ContentBlock::Text {
+                    text: "go on".into(),
+                },
+            ]),
+        ];
+        let (base_url, server) = serve_once("200 OK", String::new()).await;
+        // Only the request matters; the empty reply is an error.
+        let _ = local_provider(wire, &base_url, "")
+            .send_message(
+                &crate::test_support::http_client(),
+                &AgentMessageRequest::new("local-model", 10, &messages, &[]).with_images(&loaded),
+                &mut |_| {},
+            )
+            .await;
+        let request = server.await.unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(!body.contains("0a.png"), "{wire}: {body}");
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_wire_puts_a_tools_image_where_its_format_takes_one() {
+        let url = "data:image/png;base64,QUJD";
+
+        let body = sent_with_an_image("anthropic").await;
+        assert_eq!(
+            body["messages"][2]["content"],
+            json!([
+                {"type": "tool_result", "tool_use_id": "call_1", "content": [
+                    {"type": "text", "text": "a chart"},
+                    {"type": "image", "source":
+                        {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+                ]},
+                {"type": "text", "text": "go on"},
+            ])
+        );
+
+        let body = sent_with_an_image("openai-responses").await;
+        assert_eq!(
+            body["input"][2],
+            json!({"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "a chart"},
+                {"type": "input_image", "image_url": url},
+            ]})
+        );
+
+        let body = sent_with_an_image("openai-chat").await;
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[3..],
+            [
+                json!({"role": "tool", "tool_call_id": "call_1", "content": "a chart"}),
+                json!({"role": "user", "content": [
+                    {"type": "text", "text": "Image 1 of the result of tool call call_1:"},
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}),
+                json!({"role": "user", "content": "go on"}),
+            ]
+        );
+
+        let body = sent_with_an_image("google").await;
+        assert_eq!(
+            body["contents"][2]["parts"],
+            json!([
+                {"functionResponse": {"name": "shot", "response": {"result": "a chart"},
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": "QUJD"}}]}},
+                {"text": "go on"},
+            ])
+        );
     }
 
     #[tokio::test]

@@ -183,6 +183,7 @@ where
             settings: &crate::settings::Settings::default(),
             edit_origin: None,
             mcp: None,
+            images: None,
         },
         on_progress,
         &mut |_| Ok(()),
@@ -511,6 +512,7 @@ mod tests {
                 settings,
                 edit_origin: None,
                 mcp: Some(registry),
+                images: None,
             },
             &mut |event| on_progress(event),
             &mut |authorization| {
@@ -524,7 +526,7 @@ mod tests {
         else {
             panic!("expected tool_result");
         };
-        (authorizations, content, is_error)
+        (authorizations, content.to_string(), is_error)
     }
 
     #[test]
@@ -588,7 +590,10 @@ mod tests {
         };
         let (authorizations, content, _) =
             run_mcp(&registry, "mcp__fake__image", &interactive, &mut answer);
-        assert_eq!(content, "a chart\n[image content omitted]");
+        assert_eq!(
+            content,
+            "a chart\n[image content omitted: this model does not read images]"
+        );
         assert_eq!(authorizations, [crate::constants::HUMAN_APPROVED]);
         run_mcp(&registry, "mcp__fake__image", &interactive, &mut answer);
         assert_eq!(asked.len(), 1, "{asked:?}");
@@ -620,7 +625,10 @@ mod tests {
         settings.approval.mode = ApprovalMode::Bypass;
         for (name, expected) in [
             ("mcp__fake__echo", "echo: hi"),
-            ("mcp__fake__image", "a chart\n[image content omitted]"),
+            (
+                "mcp__fake__image",
+                "a chart\n[image content omitted: this model does not read images]",
+            ),
         ] {
             let (authorizations, content, is_error) =
                 run_mcp_with(&registry, name, &headless, &settings, &mut |_| {});

@@ -68,6 +68,12 @@ import sys
 import threading
 import time
 
+# A PNG of 2x1 pixels, 70 bytes.
+PICTURE = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE"
+    "/wEHAAH/4iOeWQAAAABJRU5ErkJggg=="
+)
+
 MODE = sys.argv[1] if len(sys.argv) > 1 else ""
 OPTIONS = dict(arg[2:].partition("=")[::2] for arg in sys.argv[2:])
 VERSION = MODE.split("=", 1)[1] if MODE.startswith("--version=") else "2025-06-18"
@@ -149,7 +155,7 @@ def call(name, arguments):
         return {
             "content": [
                 {"type": "text", "text": "a chart"},
-                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+                {"type": "image", "data": PICTURE, "mimeType": "image/png"},
             ]
         }
     if name == "structured":
