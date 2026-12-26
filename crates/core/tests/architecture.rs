@@ -13,7 +13,7 @@ use syn::visit::Visit;
 /// its own, never those of its own layer or later ones. `lib.rs` itself is
 /// the facade above all of them.
 const LAYERS: &[&[&str]] = &[
-    &["constants", "host", "tool_error"],
+    &["computer", "constants", "host", "tool_error"],
     &["conversation", "models"],
     &["state", "providers"],
     &["plan", "settings", "error", "images"],

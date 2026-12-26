@@ -20,6 +20,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["time", "macros", "sync", "rt", "net", "io-util"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", features = ["composite", "randr", "res", "shape", "xinput", "xtest"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
