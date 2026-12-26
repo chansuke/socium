@@ -179,6 +179,13 @@ tool returns are sent to it. Built-in Claude models have it, and
 `socium models import` adds it from the catalog; add it by hand to a model you
 imported or wrote before. On `google` it needs Gemini 3 or later.
 
+On `anthropic` and `openai-responses`, the `computer_use` feature sends
+[desktop control](#desktop-control) as the provider's own computer tool, which
+its models are trained on. Built-in Claude models have it, and the import adds
+it to Claude Opus 4.8 and Claude models from version 5 on. Add it by hand to an
+OpenAI model that supports the `computer` tool. Other models with `vision` get
+desktop control as an ordinary tool.
+
 - `wire = "anthropic"` speaks Anthropic Messages. Anthropic extensions
   (adaptive thinking, effort, eager tool input streaming, the built-in text
   editor tool type, and prompt caching) are sent only to models whose

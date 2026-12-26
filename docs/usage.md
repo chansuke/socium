@@ -230,6 +230,8 @@ the model opens, or runs, is allowed for the session with that answer.
   program ends when desktop control does.
 - Pasting asks when the clipboard comes from an application you have not
   allowed.
+- OpenAI can ask for your confirmation before a call. Its reason is shown, and
+  nothing runs unless you allow it.
 
 Press Esc in any window to stop the turn. When you move the mouse or type
 anything else, the remaining actions are dropped, and the model waits until you
