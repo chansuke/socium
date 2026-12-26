@@ -40,12 +40,14 @@ export class GatewayError extends Error {
 export interface BridgeOptions {
   /** This gateway's generation, larger than any earlier gateway's; see `nextGeneration`. */
   generation: number;
+  /** Lets the model use the host's desktop. No client can turn this on. */
+  computer?: boolean;
 }
 
-export function createBridge(binary: string, workspace: string, { generation }: BridgeOptions) {
+export function createBridge(binary: string, workspace: string, { generation, computer = false }: BridgeOptions) {
   const env = { ...process.env };
   delete env.SOCIUM_CLIENT_TOKEN;
-  const worker = spawn(binary, ["--client-bridge"], {
+  const worker = spawn(binary, ["--client-bridge", ...(computer ? ["--computer"] : [])], {
     cwd: workspace,
     env,
     stdio: ["pipe", "pipe", "inherit"],
