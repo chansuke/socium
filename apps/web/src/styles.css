@@ -71,6 +71,12 @@ pre { overflow: auto; padding: 11px; border-radius: 7px; background: #101417; fo
 .tool { margin: 9px 0; border-radius: 7px; padding: 7px 10px; color: var(--muted); font-size: 13px; }
 .tool summary { overflow-wrap: anywhere; cursor: pointer; }
 .tool-error { color: #f9b8ac; }
+.picture { display: block; max-width: 100%; margin: 8px 0; border: 1px solid var(--edge); border-radius: 6px; background: #101417; overflow: hidden; }
+.picture img { display: block; width: 100%; height: auto; }
+.picture-missing { margin: 8px 0; color: var(--muted); }
+.approval .picture { max-height: 25vh; }
+.approval .picture + pre { max-height: 13vh; }
+.approval .picture img { height: 100%; object-fit: contain; }
 .running { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--mint); margin-top: 12px; overflow-wrap: anywhere; }
 .pulse { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--mint); animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .3; } }

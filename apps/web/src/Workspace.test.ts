@@ -54,6 +54,53 @@ function find(predicate: (element: FakeElement) => boolean, name: string) {
   return found;
 }
 
+test("the latest screenshot and the one an approval is about are shown, and older ones wait to be opened", async () => {
+  const fetched: string[] = [];
+  const pictures = {
+    send: async () => true,
+    image: async (file: string) => {
+      fetched.push(file);
+      if (file === "gone.png") throw new Error("This picture is no longer available.");
+      return new Blob([file], { type: "image/png" });
+    },
+  } as unknown as Client;
+  const image = (file: string) => ({ file, width: 16, height: 9 });
+  const root = createRoot(dom.container as unknown as HTMLElement);
+  try {
+    const render = (approval: string | null) => act(() => root.render(createElement(Workspace, {
+      client: pictures, error: null, disabled: false, disconnect: () => {},
+      state: {
+        ...workspace(null),
+        messages: [
+          { role: "tool", text: "computer screenshot", images: [image("old.png")] },
+          { role: "tool", text: "computer left_click", images: [image("new.png")] },
+        ],
+        turn: {
+          id: "t", messages: [], draft: "", activity: null,
+          approval: approval === null ? null : {
+            request: 1, tool: "computer", summary: "", input: "", requestedBy: null, sessionOption: null, image: image(approval),
+          },
+        },
+      },
+    })));
+    const shown = () => elements(dom.container).filter(({ tagName }) => tagName === "IMG");
+    await render(null);
+    assert.deepEqual(fetched, ["new.png"]);
+    assert.equal(shown().length, 1);
+    assert.match(shown()[0]?.getAttribute("src") ?? "", /^blob:/);
+
+    await render("question1.png");
+    assert.deepEqual(fetched, ["new.png", "question1.png"]);
+    assert.equal(shown().length, 2);
+
+    await render("gone.png");
+    assert.equal(shown().length, 1);
+    assert(dom.container.textContent.includes("This picture is not available."));
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 test("a plan that appears and goes away in the same conversation keeps the conversation and its prompt draft", async () => {
   const errors: unknown[][] = [];
   const consoleError = console.error;

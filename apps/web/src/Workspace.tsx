@@ -9,6 +9,7 @@ import { maxPromptLength } from "@socium/client/protocol";
 import type { Message, Plan, PlanTaskStatus, WorkspaceState } from "@socium/client/protocol";
 import { describeActivity, planProgress, planStatusLabels } from "@socium/client/progress";
 import { AssistantMarkdown } from "./assistantMarkdown";
+import { HostPicture } from "./HostPicture";
 import { PairingDialog } from "./PairingDialog";
 
 const starters = [
@@ -171,6 +172,7 @@ function Conversation({ client, state, error, disabled }: {
   const turn = state.turn;
   const approval = turn?.approval;
   const messages = [...state.messages, ...(turn?.messages ?? [])];
+  const latestPicture = messages.reduce((latest, { images }, index) => images?.length ? index : latest, -1);
 
   async function send(event: FormEvent) {
     event.preventDefault();
@@ -205,8 +207,8 @@ function Conversation({ client, state, error, disabled }: {
             </section>
           )}
           <div aria-label="Transcript">
-            {messages.map((message, index) => <MessageCard key={index} message={message} />)}
-            {turn?.draft && <MessageCard message={{ role: "assistant", text: turn.draft }} />}
+            {messages.map((message, index) => <MessageCard key={index} client={client} message={message} latest={index === latestPicture} />)}
+            {turn?.draft && <MessageCard client={client} message={{ role: "assistant", text: turn.draft }} />}
           </div>
           {turn && !approval && <div className="running" role="status"><span className="pulse" aria-hidden />{describeActivity(turn.activity)}</div>}
           {state.notices.map((notice, index) => <p className="notice" key={index}>{notice}</p>)}
@@ -224,6 +226,9 @@ function Conversation({ client, state, error, disabled }: {
           <section className="approval" aria-label="Approval required">
             <strong>Approval required · {approval.tool}</strong>
             <p>{approval.summary}{approval.requestedBy && ` · ${approval.requestedBy}`}</p>
+            {approval.image && (
+              <HostPicture key={approval.image.file} client={client} image={approval.image} label="The host's screen, with the application this request is about" />
+            )}
             <pre tabIndex={0} aria-label="Tool call details">{approval.input}</pre>
             {approval.sessionOption && (
               <p id="session-option">Allow for session allows <InlineCode text={approval.sessionOption} /> until Socium exits.</p>
@@ -266,13 +271,22 @@ function Conversation({ client, state, error, disabled }: {
   );
 }
 
-function MessageCard({ message }: { message: Message }) {
+/** A tool call as its first line, which opens to its output. The latest pictures are open from the start. */
+function ToolCard({ client, message, latest }: { client: Client; message: Message; latest: boolean }) {
+  const [open, setOpen] = useState(latest);
+  const [title, ...body] = message.text.split("\n");
+  return <details className={message.role === "tool_error" ? "tool tool-error" : "tool"} open={latest} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{title}</summary>
+    {body.length > 0 && <pre>{body.join("\n")}</pre>}
+    {open && message.images?.map((image, index) => (
+      <HostPicture key={`${index}:${image.file}`} client={client} image={image} label={`Picture ${index + 1} from ${title}`} />
+    ))}
+  </details>;
+}
+
+function MessageCard({ client, message, latest = false }: { client: Client; message: Message; latest?: boolean }) {
   if (message.role === "tool" || message.role === "tool_error") {
-    const [title, ...body] = message.text.split("\n");
-    return <details className={message.role === "tool_error" ? "tool tool-error" : "tool"}>
-      <summary>{title}</summary>
-      {body.length > 0 && <pre>{body.join("\n")}</pre>}
-    </details>;
+    return <ToolCard client={client} message={message} latest={latest} />;
   }
   const label = { user: "You", assistant: "Socium", system: "System" }[message.role];
   return <article className={`message ${message.role}`}>
