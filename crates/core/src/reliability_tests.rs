@@ -223,6 +223,37 @@ impl Provider for WaitingProvider {
     }
 }
 #[tokio::test]
+async fn an_unfinished_background_summary_neither_blocks_the_next_turn_nor_the_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut agent = service(
+        root.path(),
+        vec![
+            Ok(text_provider_response("one", None)),
+            Ok(text_provider_response("two", None)),
+        ],
+    );
+    agent.compaction_provider = Some(std::sync::Arc::new(WaitingProvider));
+    let (settings, _) =
+        crate::Settings::from_toml("[memory]\nsession_summaries = true", None).unwrap();
+    agent.install_settings(settings);
+    agent.submit("word ".repeat(10_000)).await.unwrap();
+    assert!(agent.session_summary.is_some());
+    agent.submit("next".into()).await.unwrap();
+    // Cancelling the task, as Ctrl-C does, ends the wait before an exit.
+    agent.task_control().cancel();
+    assert!(agent.finish_session_summary().await.is_empty());
+
+    agent.compaction_provider = Some(std::sync::Arc::new(WaitingProvider));
+    agent.start_session_summary();
+    assert!(agent.session_summary.is_some());
+    let summary = agent
+        .conversation_path()
+        .with_file_name(crate::agent::session_summary::FILE_NAME);
+    drop(agent);
+    assert!(!summary.exists());
+}
+
+#[tokio::test]
 async fn http_wait_is_cancellable_and_user_request_survives() {
     let root = tempfile::tempdir().unwrap();
     let mut agent = AgentService::with_provider(
@@ -1973,7 +2004,7 @@ async fn cancelling_a_compaction_ends_the_turn_and_leaves_the_summary_alone() {
         let root = tempfile::tempdir().unwrap();
         let reads = large_reads(root.path(), 20, 20_000);
         let (mut agent, _) = nearly_full_agent(root.path(), vec![Ok(reads)]);
-        agent.compaction_provider = Some(Box::new(WaitingProvider));
+        agent.compaction_provider = Some(std::sync::Arc::new(WaitingProvider));
         if !mid_turn {
             // The history no longer fits, and the last request says so.
             agent.active_model.context_window = Some(40_000);

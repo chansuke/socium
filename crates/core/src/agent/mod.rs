@@ -1,5 +1,6 @@
 pub mod compaction;
 pub mod context;
+pub(crate) mod session_summary;
 pub(crate) mod subagent;
 pub mod turn;
 pub(crate) mod verify;

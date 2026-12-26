@@ -79,6 +79,12 @@ pub const COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS: usize = 600;
 pub const COMPACTION_USER_MESSAGE_MAX_CHARACTERS: usize = 8_000;
 /// The whole transcript sent for compaction; the middle goes first.
 pub const COMPACTION_TRANSCRIPT_MAX_CHARACTERS: usize = 400_000;
+/// Estimated tokens of conversation before its first background summary for
+/// the next session, and of new conversation before each update.
+pub const SESSION_SUMMARY_START_TOKENS: u32 = 10_000;
+pub const SESSION_SUMMARY_UPDATE_TOKENS: u32 = 5_000;
+/// How much of that summary the next session's prompt takes.
+pub const MAX_SESSION_SUMMARY_CHARACTERS: usize = 16_000;
 /// A request kept word for word beside the summary: the first one, and the
 /// latest one it covers.
 pub const MAX_KEPT_REQUEST_CHARACTERS: usize = 8_000;

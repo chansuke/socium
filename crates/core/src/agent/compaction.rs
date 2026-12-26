@@ -152,29 +152,9 @@ pub(crate) async fn compact_history(
         messages: &messages[covered..boundary],
         session,
     };
-    let (provider, summary_model) = summarizer;
-    let mut attempt = 0;
-    let (summary_result, answered) = loop {
-        let outcome = tokio::select! {
-            biased;
-            _ = control.cancelled() => return Err(AgentError::Cancelled),
-            result = summarize_with_llm(provider, summary_model, client, &request) => result,
-        };
-        // Retried as a turn's request is: the shorter summary used instead
-        // loses most of what it covers.
-        if let (Err(err), None) = &outcome
-            && err.is_retryable()
-            && attempt < MAX_RETRIES
-        {
-            attempt += 1;
-            if !control.pause(retry_delay(err, attempt)).await {
-                return Err(AgentError::Cancelled);
-            }
-            continue;
-        }
-        break outcome;
-    };
-    let answered = answered.map(|usage| (summary_model.to_string(), usage));
+    let (summary_result, answered) =
+        summarize_with_retries(summarizer, client, control, &request).await?;
+    let answered = answered.map(|usage| (summarizer.1.to_string(), usage));
     let (text, fallback_reason) = match summary_result {
         Ok(text) => (text, None),
         Err(err) => {
@@ -219,6 +199,36 @@ pub(crate) struct CompactionRequest<'a> {
     /// The conversation the summary is for; see
     /// [`AgentMessageRequest::session`].
     pub session: Option<&'a str>,
+}
+
+/// As [`summarize_with_llm`], retried as a turn's request is: what is used
+/// without the model's summary loses most of what it covers. `Cancelled` is
+/// the only error of its own.
+pub(crate) async fn summarize_with_retries(
+    (provider, model): (&dyn Provider, &str),
+    client: &reqwest::Client,
+    control: &crate::TaskControl,
+    request: &CompactionRequest<'_>,
+) -> Result<(Result<String, ProviderError>, Option<Option<TokenUsage>>), AgentError> {
+    let mut attempt = 0;
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = control.cancelled() => return Err(AgentError::Cancelled),
+            result = summarize_with_llm(provider, model, client, request) => result,
+        };
+        if let (Err(err), None) = &outcome
+            && err.is_retryable()
+            && attempt < MAX_RETRIES
+        {
+            attempt += 1;
+            if !control.pause(retry_delay(err, attempt)).await {
+                return Err(AgentError::Cancelled);
+            }
+            continue;
+        }
+        return Ok(outcome);
+    }
 }
 
 /// Summarize conversation history with a dedicated (cheap) model. Returns
