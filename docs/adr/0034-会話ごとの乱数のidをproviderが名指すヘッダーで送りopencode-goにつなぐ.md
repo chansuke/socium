@@ -8,6 +8,8 @@ links:
   kind: amends
 - target: 23
   kind: amends
+- target: 40
+  kind: relates-to
 ---
 
 # 会話ごとの乱数のIDをproviderが名指すヘッダーで送りOpenCode Goにつなぐ
