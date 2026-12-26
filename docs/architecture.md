@@ -24,7 +24,7 @@ Test code is not checked.
 | 6 | `progress` | `AgentProgress`, what a running turn reports to the UI |
 | 7 | `control` | `TaskControl`: cancellation, approvals waiting for an answer, steering |
 | 8 | `process`, `mcp` | Running a command in the sandbox with bounded output; MCP servers, their tools, and OAuth tokens |
-| 9 | `tools` | The built-in tools and the tool list a model is offered |
+| 9 | `tools`, `desktop` | The built-in tools and the tool list a model is offered; desktop control for a session: its two tools, which applications are allowed, and when to stop |
 | 10 | `approval`, `instructions` | Whether a call runs, asks, or is refused; nested instruction files, which tools read |
 | 11 | `dispatch`, `session` | Running one tool call through the gate; saved sessions |
 | 12 | `agent`, `model_import` | Turns, context, compaction, and subagents; `models.d` files written from the models.dev catalog |

@@ -16,7 +16,7 @@ use x11rb::rust_connection::RustConnection;
 mod capture;
 mod input;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod watch;
 
 pub use capture::Frame;
@@ -25,6 +25,7 @@ pub use watch::{UserInput, UserInputWatch};
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
+        CLIPBOARD,
         WM_STATE,
         _NET_ACTIVE_WINDOW,
         _NET_SUPPORTING_WM_CHECK,
@@ -73,6 +74,33 @@ enum Owner {
     /// panel and dialogs. No permission covers it.
     WindowManager,
     /// The server names no local process, as for a program on another host.
+    Unknown,
+}
+
+impl Owner {
+    fn app(self) -> Option<App> {
+        match self {
+            Self::App(app) => Some(app),
+            Self::WindowManager | Self::Unknown => None,
+        }
+    }
+}
+
+/// What a paste takes its text from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// What was copied, as Ctrl+V inserts.
+    Clipboard,
+    /// What was last selected, as the middle button inserts.
+    Primary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionOwner {
+    Nobody,
+    App(App),
+    /// Such as the desktop, which keeps what an application that has ended
+    /// copied.
     Unknown,
 }
 
@@ -166,6 +194,42 @@ impl Desktop {
         Ok(windows)
     }
 
+    /// The application a click at `point` reaches, if one can be named.
+    pub fn app_at(&self, point: Point) -> Result<Option<App>, DesktopError> {
+        self.exclusively(|| {
+            Ok(self
+                .top_level_at(point)?
+                .and_then(|id| self.owner(id).app()))
+        })
+    }
+
+    /// The application that keys go to, if one can be named.
+    pub fn focused_app(&self) -> Result<Option<App>, DesktopError> {
+        self.exclusively(|| {
+            Ok(self
+                .focused_top_level()?
+                .and_then(|id| self.owner(id).app()))
+        })
+    }
+
+    /// Who provides what a paste inserts.
+    pub fn selection_owner(&self, selection: Selection) -> Result<SelectionOwner, DesktopError> {
+        let atom = match selection {
+            Selection::Clipboard => self.atoms.CLIPBOARD,
+            Selection::Primary => AtomEnum::PRIMARY.into(),
+        };
+        self.exclusively(|| {
+            let window = self.connection.get_selection_owner(atom)?.reply()?.owner;
+            if window == x11rb::NONE {
+                return Ok(SelectionOwner::Nobody);
+            }
+            Ok(self
+                .owner(window)
+                .app()
+                .map_or(SelectionOwner::Unknown, SelectionOwner::App))
+        })
+    }
+
     /// Where the pointer is.
     pub fn pointer(&self) -> Result<Point, DesktopError> {
         let pointer = self.connection.query_pointer(self.root)?.reply()?;
@@ -181,7 +245,8 @@ impl Desktop {
         self.exclusively(|| {
             proceed(guard)?;
             let owner = self.owner(window.id);
-            check(&owner, guard, Access::Click)?;
+            // It gets no input from this, and is seen only in front.
+            check(&owner, guard, Access::View)?;
             let client = self.client_window(window.id).unwrap_or(window.id);
             // Source 2 is a pager: a direct wish of the user.
             let message = ClientMessageEvent::new(
@@ -470,10 +535,11 @@ fn draws_frames_for(manager: u32, pid: u32) -> bool {
         .file_name()
         .is_some_and(|name| name == "mutter-x11-frames")
         && std::fs::metadata(&program).is_ok_and(|file| file.uid() == 0)
-        && parent(pid) == Some(manager)
+        && parent_process(pid) == Some(manager)
 }
 
-fn parent(pid: u32) -> Option<u32> {
+/// The process that started `pid`, or took it over.
+pub(crate) fn parent_process(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name in parentheses may itself hold spaces and parentheses.
     let (_, fields) = stat.rsplit_once(')')?;

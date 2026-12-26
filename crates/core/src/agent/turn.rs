@@ -69,6 +69,8 @@ pub(crate) struct TurnContext<'a> {
     /// The MCP servers whose tools are among `tools`; the main agent's
     /// alone, so `None` for subagents.
     pub(crate) mcp: Option<&'a std::sync::Arc<crate::mcp::McpRegistry>>,
+    /// Desktop control, which only the main agent has.
+    pub(crate) desktop: Option<&'a std::sync::Arc<crate::desktop::DesktopControl>>,
     /// Whether the model reads images: the `vision` feature.
     pub(crate) vision: bool,
     /// Whether the main agent is nudged once before stopping with unverified
@@ -796,6 +798,7 @@ where
                         edit_origin: ctx.edit_origin,
                         mcp: ctx.mcp,
                         images: images.as_ref(),
+                        desktop: ctx.desktop,
                     },
                     &mut tool_progress,
                     &mut |authorization| {
@@ -1162,6 +1165,7 @@ mod tests {
             clock: ActivityClock::start(0),
             web_search: None,
             mcp: None,
+            desktop: None,
             vision: false,
             verify_before_stop: true,
         };

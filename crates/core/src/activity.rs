@@ -376,6 +376,25 @@ pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
     if tool == crate::constants::PLAN_TOOL_NAME {
         return crate::plan::summarize_update(input);
     }
+    if tool == "computer" {
+        let actions = input["actions"].as_array().into_iter().flatten();
+        let steps = actions.map(|action| {
+            let name = action["action"].as_str().unwrap_or_default();
+            match action["text"].as_str() {
+                Some(text) => format!("{name} {text:?}"),
+                None => name.to_string(),
+            }
+        });
+        return one_line(&steps.collect::<Vec<_>>().join(", "));
+    }
+    if tool == "computer_app" {
+        let command = input["command"].as_array().into_iter().flatten();
+        let words = [&input["action"], &input["name"]]
+            .into_iter()
+            .chain(command);
+        let words = words.filter_map(Value::as_str).collect::<Vec<_>>();
+        return one_line(&words.join(" "));
+    }
     if tool.starts_with(crate::constants::MCP_TOOL_PREFIX) {
         // Each server names its own fields, so the arguments are shown as
         // they are.
@@ -733,6 +752,23 @@ mod tests {
             r#"{"issue":7}"#
         );
         assert_eq!(summarize_tool_input("mcp__time__now", &json!({})), "");
+        assert_eq!(
+            summarize_tool_input(
+                "computer",
+                &json!({"actions": [
+                    {"action": "left_click", "coordinate": [1, 2]},
+                    {"action": "type", "text": "hi"},
+                ]})
+            ),
+            "left_click, type \"hi\""
+        );
+        assert_eq!(
+            summarize_tool_input(
+                "computer_app",
+                &json!({"action": "run", "command": ["python3", "app.py"]})
+            ),
+            "run python3 app.py"
+        );
     }
 
     #[test]

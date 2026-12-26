@@ -22,7 +22,7 @@ const LAYERS: &[&[&str]] = &[
     &["progress"],
     &["control"],
     &["process", "mcp"],
-    &["tools"],
+    &["tools", "desktop"],
     &["approval", "instructions"],
     &["dispatch", "session"],
     &["agent", "model_import"],

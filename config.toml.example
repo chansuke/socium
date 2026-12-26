@@ -83,6 +83,17 @@ enabled = false
 # summary. Nobody reviews it first. Off unless set to true.
 session_summaries = false
 
+[computer]
+# Lets /computer and --computer give the model your X11 desktop, outside the
+# sandbox: it sees and operates the applications you allow when it asks, and
+# only for that session. Off unless set to true.
+enabled = false
+# Applications by the path or file name of their program, or their name in the
+# desktop's menu. Those in allow_apps are used without asking (a bare name
+# covers only programs installed by root); those in deny_apps are refused.
+allow_apps = []
+deny_apps = []
+
 # MCP servers whose tools the model may call. A table has either `command`,
 # a local server started over stdio when Socium starts, or `url`, a remote
 # server reached over Streamable HTTP. A local server runs on the host,

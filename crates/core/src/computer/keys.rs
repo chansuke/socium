@@ -19,6 +19,18 @@ pub struct Chord {
 }
 
 impl Chord {
+    /// Whether programs take it as a wish to paste.
+    pub(crate) fn pastes(&self) -> bool {
+        const INSERT: u32 = 0xff63;
+        match self.key {
+            Some(key) if key == u32::from('v') || key == u32::from('V') => {
+                self.modifiers.contains(&CONTROL)
+            }
+            Some(INSERT) => self.modifiers.contains(&SHIFT),
+            _ => false,
+        }
+    }
+
     /// Reads `+`-separated names: modifiers first, then at most one other
     /// key. Names are those of `xdotool` and of common keyboards, in any
     /// case; one character stands for itself.

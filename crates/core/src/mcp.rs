@@ -1171,7 +1171,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// `path` without relative entries and entries in the workspace, so the
 /// workspace cannot provide the program a server's command names.
-fn path_outside(path: &str, workspace_root: &Path) -> String {
+pub(crate) fn path_outside(path: &str, workspace_root: &Path) -> String {
     let workspace = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());

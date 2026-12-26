@@ -27,6 +27,20 @@ pub enum Grant {
     Read(Vec<String>),
     /// Calls to the MCP tool with this exposed name.
     McpTool(String),
+    /// Seeing and operating this application's windows (ADR 28), as far as
+    /// its kind allows.
+    App(AppGrant),
+}
+
+/// An application as a grant names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppGrant {
+    pub(crate) executable: PathBuf,
+    /// What its windows call themselves, which only narrows the grant.
+    pub(crate) class: String,
+    /// The one process it covers, for a program such as Python that runs
+    /// many applications.
+    pub(crate) pid: Option<u32>,
 }
 
 impl Grant {
@@ -38,6 +52,7 @@ impl Grant {
             Grant::Edit(paths) => format!("edits to {}", paths.join(", ")),
             Grant::Read(paths) => format!("reading {}", paths.join(", ")),
             Grant::McpTool(name) => format!("the MCP tool `{name}`"),
+            Grant::App(app) => format!("the application `{}`", app.name()),
         }
     }
 
@@ -49,7 +64,23 @@ impl Grant {
                 paths.iter().all(|path| granted.contains(path))
             }
             (Grant::McpTool(granted), Grant::McpTool(name)) => granted == name,
+            (Grant::App(granted), Grant::App(app)) => granted == app,
             _ => false,
+        }
+    }
+}
+
+impl AppGrant {
+    fn name(&self) -> String {
+        let program = self
+            .executable
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if self.class.is_empty() {
+            program
+        } else {
+            self.class.clone()
         }
     }
 }
