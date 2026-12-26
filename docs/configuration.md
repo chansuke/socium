@@ -511,6 +511,26 @@ plain Markdown: edit or delete them yourself at any time. Commands and
 sandboxed MCP servers cannot see them, and a Git worktree has its own. Put
 rules for everyone who works on the project in `AGENTS.md` instead.
 
+### Session summaries
+
+With `[memory] session_summaries = true`, Socium also summarizes the
+conversation in the background and starts the next new session with that
+summary. It is a separate switch, off by default, because each summary is a
+billed call to the model's `compact_model` and nobody reviews it before it is
+used.
+
+The first summary is written after a turn once the conversation reaches about
+10,000 tokens, and it is updated after about every 5,000 more. You can keep
+working meanwhile. It is saved in `.socium/sessions/<id>/summary.json` and
+deleted with its session. A new session, at startup or after `/clear`, gets
+the summary of the most recently used session that has one, up to 16,000
+characters, marked as unreviewed background, and Socium says which session it
+came from. A session you resume has its own history and gets none.
+
+`/clear`, `/resume`, `/rewind` and quitting cancel a summary still being
+written, so the last part of a conversation may be missing from it.
+`socium -p` waits for it after the reply; Ctrl-C ends the wait.
+
 ## Subagent types
 
 Define your own subagent types in `~/.config/socium/agents/*.md` (or
