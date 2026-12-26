@@ -183,7 +183,24 @@ struct CatalogModel {
 #[derive(Deserialize)]
 struct Modalities {
     #[serde(default)]
+    input: Vec<String>,
+    #[serde(default)]
     output: Vec<String>,
+}
+
+impl CatalogModel {
+    /// Whether images in tool results can be sent to it on `wire`. Gemini
+    /// models before 3 read images, but not in a function's response.
+    fn reads_tool_images(&self, wire: &str) -> bool {
+        let reads = self
+            .modalities
+            .as_ref()
+            .is_some_and(|modalities| modalities.input.iter().any(|m| m == "image"));
+        let old_gemini = ["gemini-1", "gemini-2"]
+            .iter()
+            .any(|prefix| self.id.starts_with(prefix));
+        reads && !(wire == GOOGLE && old_gemini)
+    }
 }
 
 #[derive(Deserialize)]
@@ -522,13 +539,10 @@ fn write_model(text: &mut String, item: &Mapped, provider: &str) {
     {
         let _ = writeln!(text, "description = {}", string(name));
     }
-    if !item.features.is_empty() {
-        let list = item
-            .features
-            .iter()
-            .map(|feature| string(feature))
-            .collect::<Vec<_>>()
-            .join(", ");
+    let vision = item.model.reads_tool_images(item.key.0).then_some("vision");
+    let features = item.features.iter().copied().chain(vision);
+    let list = features.map(string).collect::<Vec<_>>().join(", ");
+    if !list.is_empty() {
         let _ = writeln!(text, "features = [{list}]");
     }
     let tokens = |number: Option<&serde_json::Number>| {
@@ -756,10 +770,11 @@ mod tests {
                 "{alias}"
             );
         }
-        // A Claude model off Anthropic's own API gets only effort.
+        // A Claude model off Anthropic's own API gets no extension but
+        // effort; it reads images there as well.
         assert!(
             model_block(&opencode.toml, "opencode/claude-haiku-5-5")
-                .contains("features = [\"effort\"]\n")
+                .contains("features = [\"effort\", \"vision\"]\n")
         );
         assert_eq!(opencode.models, 4);
         assert_eq!(
@@ -769,6 +784,21 @@ mod tests {
                 "opencode/kimi-k2: deprecated",
             ]
         );
+    }
+
+    #[test]
+    fn only_models_that_take_images_in_tool_results_get_vision() {
+        let model = |id: &str, input: &str| {
+            CatalogModel::deserialize(serde_json::json!({
+                "id": id, "modalities": {"input": ["text", input], "output": ["text"]},
+            }))
+            .unwrap()
+        };
+        assert!(model("gemini-3.5-flash", "image").reads_tool_images(GOOGLE));
+        assert!(!model("gemini-2.5-flash", "image").reads_tool_images(GOOGLE));
+        // Chat Completions sends the images in a user message instead.
+        assert!(model("gemini-2.5-flash", "image").reads_tool_images(OPENAI_CHAT));
+        assert!(!model("glm-5.3", "audio").reads_tool_images(OPENAI_CHAT));
     }
 
     #[test]

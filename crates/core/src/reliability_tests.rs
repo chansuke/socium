@@ -530,6 +530,7 @@ fn failed_execution_intent_after_approval_has_no_side_effects() {
             settings: &crate::settings::Settings::default(),
             edit_origin: None,
             mcp: None,
+            images: None,
         },
         &mut |e| {
             if let AgentProgress::ApprovalRequested { request_id, .. } = e {
@@ -1105,13 +1106,14 @@ fn run_with_settings(
             settings,
             edit_origin: None,
             mcp: None,
+            images: None,
         },
         &mut |event| on_progress(event),
         &mut |_| Ok(()),
     ) {
         ContentBlock::ToolResult {
             content, is_error, ..
-        } => (is_error != Some(true), content),
+        } => (is_error != Some(true), content.to_string()),
         other => panic!("{other:?}"),
     }
 }

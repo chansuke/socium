@@ -131,7 +131,7 @@ fn request_body(
 ) -> Result<Value, ProviderError> {
     let mut input = Vec::new();
     for message in request.messages {
-        append_items(&mut input, message);
+        append_items(&mut input, message, request);
     }
     let tools = request
         .tools
@@ -177,7 +177,7 @@ fn request_body(
 /// Appends one history message as Responses input items. Thinking is sent
 /// only when it holds a reasoning item from this wire; an Anthropic
 /// signature is meaningless here.
-fn append_items(items: &mut Vec<Value>, message: &Message) {
+fn append_items(items: &mut Vec<Value>, message: &Message, request: &AgentMessageRequest<'_>) {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -238,7 +238,22 @@ fn append_items(items: &mut Vec<Value>, message: &Message) {
                         let output = if *is_error == Some(true) {
                             format!("Error: {content}")
                         } else {
-                            content.clone()
+                            content.to_string()
+                        };
+                        let images = request
+                            .sendable_images(content)
+                            .map(|(image, data)| {
+                                json!({
+                                    "type": "input_image",
+                                    "image_url": crate::providers::data_url(image, data),
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let output = if images.is_empty() {
+                            Value::String(output)
+                        } else {
+                            let text = json!({"type": "input_text", "text": output});
+                            std::iter::once(text).chain(images).collect()
                         };
                         items.push(json!({
                             "type": "function_call_output",
@@ -317,9 +332,10 @@ features = ["effort"]
     }
 
     fn items(messages: &[Message]) -> Vec<Value> {
+        let request = AgentMessageRequest::new("m", 10, messages, &[]);
         let mut items = Vec::new();
         for message in messages {
-            append_items(&mut items, message);
+            append_items(&mut items, message, &request);
         }
         items
     }

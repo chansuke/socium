@@ -69,6 +69,8 @@ pub(crate) struct TurnContext<'a> {
     /// The MCP servers whose tools are among `tools`; the main agent's
     /// alone, so `None` for subagents.
     pub(crate) mcp: Option<&'a std::sync::Arc<crate::mcp::McpRegistry>>,
+    /// Whether the model reads images: the `vision` feature.
+    pub(crate) vision: bool,
     /// Whether the main agent is nudged once before stopping with unverified
     /// workspace edits.
     pub(crate) verify_before_stop: bool,
@@ -136,6 +138,14 @@ where
     let mut continuations = 0;
     let clock = ctx.clock;
     let first_request_messages = messages.len();
+    let images = ctx.vision.then(|| {
+        crate::images::ImageStore::new(crate::session::session_file(
+            ctx.workspace_root,
+            ctx.session_id,
+            crate::images::IMAGES_DIR_NAME,
+        ))
+    });
+    let mut loaded_images = crate::conversation::LoadedImages::default();
     for round in ctx.rounds_done..MAX_TOOL_ROUNDS {
         let round_number = round + 1;
         let emit = |on_progress: &mut F, kind: ActivityKind| {
@@ -183,7 +193,11 @@ where
         let threshold = ctx.compaction_threshold_override.unwrap_or_else(|| {
             crate::agent::compaction::compaction_threshold_tokens(limit, ctx.compact_at_tokens)
         });
-        if estimate >= threshold
+        // Providers also refuse a request with too many images, however few
+        // tokens they are.
+        let images_full =
+            ctx.vision && crate::images::over_request_limit(messages, budget.context_window_tokens);
+        if (estimate >= threshold || images_full)
             && !output_cut
             && messages.len() > first_request_messages
             && crate::agent::compaction::frees_more_than_it_keeps(
@@ -193,9 +207,13 @@ where
             )
         {
             return Err(AgentError::ContextFull {
-                message: format!(
-                    "The history reached the compaction threshold (about {estimate} of {threshold} tokens)"
-                ),
+                message: if images_full {
+                    "The history holds as many images as one request may".into()
+                } else {
+                    format!(
+                        "The history reached the compaction threshold (about {estimate} of {threshold} tokens)"
+                    )
+                },
                 rounds_done: round,
                 estimate_scale: budget.estimate_scale,
             });
@@ -228,18 +246,21 @@ where
         );
         // Thinking another provider or model wrote stays in the history
         // but is not sent where it cannot be read.
-        let readable = crate::conversation::readable_thinking(messages, &|origin| {
+        let shown = crate::images::load(images.as_ref(), messages, &mut loaded_images);
+        let shown = shown.as_deref().unwrap_or(messages);
+        let readable = crate::conversation::readable_thinking(shown, &|origin| {
             ctx.provider.reads_thinking_from(origin)
         });
         let message_request = AgentMessageRequest::with_system_prompt(
             ctx.model,
             ctx.max_tokens,
             ctx.system,
-            readable.as_deref().unwrap_or(messages),
+            readable.as_deref().unwrap_or(shown),
             // A model that rejects tool definitions is sent none.
             if supports_tools { ctx.tools } else { &[] },
         )
-        .in_session(ctx.request_session);
+        .in_session(ctx.request_session)
+        .with_images(&loaded_images);
         let mut attempt = 0;
         let (result, received) = loop {
             let mut round_activity = RoundActivity::start();
@@ -575,7 +596,7 @@ where
                     let result = match outcome {
                         Ok(content) => ContentBlock::ToolResult {
                             tool_use_id: id.clone(),
-                            content,
+                            content: content.into(),
                             is_error: None,
                         },
                         Err(err) => tool_error(id.clone(), err),
@@ -713,7 +734,7 @@ where
                         plan_view = Some(recorded.view);
                         ContentBlock::ToolResult {
                             tool_use_id: id,
-                            content: recorded.receipt,
+                            content: recorded.receipt.into(),
                             is_error: None,
                         }
                     }
@@ -734,7 +755,7 @@ where
                 match outcome {
                     Ok(content) => ContentBlock::ToolResult {
                         tool_use_id: id,
-                        content,
+                        content: content.into(),
                         is_error: None,
                     },
                     Err(err) => tool_error(id, err),
@@ -758,7 +779,7 @@ where
                 match report {
                     Ok(content) => ContentBlock::ToolResult {
                         tool_use_id: id,
-                        content,
+                        content: content.into(),
                         is_error: None,
                     },
                     Err(err) => tool_error(id, err),
@@ -774,6 +795,7 @@ where
                         settings: ctx.settings,
                         edit_origin: ctx.edit_origin,
                         mcp: ctx.mcp,
+                        images: images.as_ref(),
                     },
                     &mut tool_progress,
                     &mut |authorization| {
@@ -954,29 +976,20 @@ fn exceeds_result_limit(content: &str) -> bool {
 
 /// One result keeps at most `MAX_TOOL_RESULT_CHARACTERS`, its head and
 /// tail, so a single call cannot fill the window.
-fn bounded(result: ContentBlock) -> ContentBlock {
-    match result {
-        ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-        } => ContentBlock::ToolResult {
-            tool_use_id,
-            content: crate::conversation::elide_tool_output(
-                &content,
-                crate::constants::MAX_TOOL_RESULT_CHARACTERS,
-                "from this result",
-            ),
-            is_error,
-        },
-        other => other,
+fn bounded(mut result: ContentBlock) -> ContentBlock {
+    if let ContentBlock::ToolResult { content, .. } = &mut result {
+        content.elide(
+            crate::constants::MAX_TOOL_RESULT_CHARACTERS,
+            "from this result",
+        );
     }
+    result
 }
 
 fn tool_error(tool_use_id: String, err: ToolError) -> ContentBlock {
     ContentBlock::ToolResult {
         tool_use_id,
-        content: err.to_string(),
+        content: err.to_string().into(),
         is_error: Some(true),
     }
 }
@@ -1149,6 +1162,7 @@ mod tests {
             clock: ActivityClock::start(0),
             web_search: None,
             mcp: None,
+            vision: false,
             verify_before_stop: true,
         };
         let agent = |agent_type: &str| {
@@ -1265,7 +1279,7 @@ mod tests {
                     ids.iter()
                         .map(|id| ContentBlock::ToolResult {
                             tool_use_id: id.clone(),
-                            content: format!("result of {id}"),
+                            content: format!("result of {id}").into(),
                             is_error: None,
                         })
                         .collect(),

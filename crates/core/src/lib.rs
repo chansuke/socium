@@ -10,6 +10,7 @@ mod control;
 mod dispatch;
 mod execution;
 pub mod host;
+mod images;
 mod instructions;
 mod mcp;
 pub mod model_import;
@@ -51,8 +52,8 @@ use crate::activity::ActivityClock;
 use crate::activity_log::{ACTIVITY_LOG_FILE_NAME, ActivityRecorder};
 use crate::agent::compaction::{compact_history, compaction_threshold_tokens};
 use crate::agent::context::{
-    context_metrics_for_input, history_input_tokens, prepare_context_messages,
-    resolve_context_budget,
+    context_metrics_for_input, history_images_over_limit, history_input_tokens,
+    prepare_context_messages, resolve_context_budget,
 };
 use crate::agent::session_summary;
 use crate::agent::subagent::catalog::{
@@ -1968,6 +1969,7 @@ impl AgentService {
                 clock,
                 web_search: self.web_search.as_ref(),
                 mcp: self.mcp.registry(),
+                vision: self.active_model.features.vision,
                 verify_before_stop: self.verify_before_stop,
             };
             let raw_len = self.messages.len();
@@ -2174,10 +2176,19 @@ impl AgentService {
     }
 
     fn should_auto_compact(&self) -> Result<bool, AgentError> {
+        let budget = self.context_budget();
+        if self.active_model.features.vision
+            && history_images_over_limit(
+                &self.messages,
+                &self.summary_state,
+                budget.context_window_tokens,
+            )
+        {
+            return Ok(true);
+        }
         let Some(usage) = self.last_measured_usage else {
             return Ok(false);
         };
-        let budget = self.context_budget();
         let threshold = self.compaction_threshold(budget.input_budget_tokens());
         Ok(usage.total_input_tokens() >= threshold)
     }
@@ -2268,7 +2279,7 @@ mod tests {
             ]),
             Message::user_blocks(vec![ContentBlock::ToolResult {
                 tool_use_id: "tool_1".to_string(),
-                content: "Path: src/lib.rs".to_string(),
+                content: "Path: src/lib.rs".into(),
                 is_error: None,
             }]),
         ];
@@ -2838,6 +2849,119 @@ mod tests {
         // The tool providers would refuse is reported once, in the first turn.
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`bad.name`"), "{warnings:?}");
+    }
+
+    /// ADR 26 end to end: a picture from an MCP server reaches a model that
+    /// reads images as a file of the session, and any other model as words.
+    #[tokio::test]
+    async fn an_mcp_picture_is_kept_in_the_session_and_shown_only_to_a_model_with_vision() {
+        for vision in [true, false] {
+            let workspace = make_temp_dir("mcp_picture");
+            let provider = ScriptedProvider::new(vec![
+                Ok(crate::providers::ProviderResponse {
+                    message: crate::conversation::AgentMessageResponse {
+                        content: vec![ContentBlock::ToolUse {
+                            id: "m1".into(),
+                            name: "mcp__fake__image".into(),
+                            input: json!({}),
+                        }],
+                        ..Default::default()
+                    },
+                    streamed_text: false,
+                    usage: None,
+                }),
+                Ok(text_provider_response("Seen.", None)),
+            ]);
+            let requests = provider.recorded_requests.clone();
+            let mut service =
+                service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+            service.active_model.features.vision = vision;
+            service.env = std::sync::Arc::new(crate::host::process_env);
+            let (settings, _) = crate::Settings::from_toml(
+                &format!(
+                    "[mcp.servers.fake]\ncommand = [\"python3\", \"{}\"]\nallow = [\"image\"]",
+                    crate::mcp::tests::FAKE_SERVER
+                ),
+                None,
+            )
+            .unwrap();
+            service.install_settings(settings);
+
+            service.submit("show the chart".into()).await.unwrap();
+
+            let requests = requests.lock().unwrap();
+            let content = &requests[1]["messages"][2]["content"][0]["content"];
+            let images = crate::session::session_file(
+                workspace.path(),
+                &service.session_id,
+                crate::images::IMAGES_DIR_NAME,
+            );
+            if !vision {
+                assert_eq!(
+                    content,
+                    "a chart\n[image content omitted: this model does not read images]"
+                );
+                assert!(!images.exists());
+                continue;
+            }
+            assert_eq!(content[0]["text"], "a chart\n[image 1: 2x1]");
+            let file = content[1]["file"].as_str().unwrap();
+            assert_eq!(std::fs::read(images.join(file)).unwrap().len(), 70);
+            // The saved conversation refers to the file; it does not hold it.
+            let saved = std::fs::read_to_string(service.conversation_path()).unwrap();
+            assert!(saved.contains(file) && !saved.contains("iVBOR"), "{saved}");
+            // No file tool reads the user's pictures.
+            let path = images.join(file);
+            let path = path.strip_prefix(workspace.path()).unwrap();
+            let read = crate::tools::run_tool_call(
+                workspace.path(),
+                "r",
+                "read_file",
+                &json!({"path": path}),
+            );
+            assert!(
+                matches!(
+                    read,
+                    ContentBlock::ToolResult {
+                        is_error: Some(true),
+                        ..
+                    }
+                ),
+                "{read:?}"
+            );
+            crate::session::delete_session_dir(workspace.path(), &service.session_id).unwrap();
+            assert!(!images.exists());
+        }
+    }
+
+    #[test]
+    fn a_history_with_too_many_image_bytes_is_compacted_before_the_next_turn() {
+        let image = crate::conversation::ImageRef {
+            file: "a.png".into(),
+            media_type: "image/png".into(),
+            width: 100,
+            height: 100,
+            bytes: 3_600_000,
+        };
+        let shot = Message::user_blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            content: crate::conversation::ToolContent::with_images("shot".into(), vec![image]),
+            is_error: None,
+        }]);
+        let workspace = make_temp_dir("image_bytes");
+        let mut service = service_with_scripted_provider(
+            workspace.path(),
+            ScriptedProvider::new(Vec::new()),
+            vec![shot; 6],
+            None,
+        );
+        assert!(service.should_auto_compact().unwrap());
+        // Another model is sent words in their place.
+        service.active_model.features.vision = false;
+        assert!(!service.should_auto_compact().unwrap());
+        service.active_model.features.vision = true;
+        service.messages.pop();
+        assert!(!service.should_auto_compact().unwrap());
     }
 
     /// ADR 33 end to end: the model calls a tool of a sandboxed server
