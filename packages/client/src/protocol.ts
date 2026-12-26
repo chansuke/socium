@@ -1,8 +1,17 @@
 export type MessageRole = "user" | "assistant" | "system" | "tool" | "tool_error";
 
+/** A picture on the host, which `Client.image` fetches by its `file`. */
+export interface HostImage {
+  file: string;
+  width: number;
+  height: number;
+}
+
 export interface Message {
   role: MessageRole;
   text: string;
+  /** What a tool returned as pictures, such as a screenshot. */
+  images?: HostImage[];
 }
 
 export interface Session {
@@ -30,6 +39,8 @@ export interface Approval {
   requestedBy: string | null;
   /** What "allow for this session" would allow, such as "`cargo test` commands"; null when not offered. */
   sessionOption: string | null;
+  /** The host's screen, when the request is about its desktop. It is gone once someone answered. */
+  image: HostImage | null;
 }
 
 export type PlanTaskStatus = "pending" | "active" | "blocked" | "done" | "dropped";

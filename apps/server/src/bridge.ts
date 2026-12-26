@@ -16,6 +16,7 @@ type Event =
   | { type: "plan"; plan: Plan }
   | ({ type: "activity" } & Activity)
   | { type: "outcome"; notices: string[] }
+  | { type: "image"; id: string; mediaType: string | null; data: string | null }
   | { type: "response"; id: string; error: string | null };
 
 export type WorkerCommand =
@@ -25,6 +26,11 @@ export type WorkerCommand =
   | { action: "cancel" }
   | { action: "approve"; request: number; allow: boolean; scope: ApprovalScope }
   | { action: "set_model"; model: string };
+
+export interface ImageData {
+  mediaType: string;
+  bytes: Buffer;
+}
 
 export type StateListener = (state: WorkspaceState | null) => void;
 
@@ -44,6 +50,9 @@ export interface BridgeOptions {
   computer?: boolean;
 }
 
+/** Each may take megabytes, so a client cannot ask for any number at once. */
+const maxWaitingImages = 32;
+
 export function createBridge(binary: string, workspace: string, { generation, computer = false }: BridgeOptions) {
   const env = { ...process.env };
   delete env.SOCIUM_CLIENT_TOKEN;
@@ -59,6 +68,8 @@ export function createBridge(binary: string, workspace: string, { generation, co
   let notices: string[] = [];
   let stopped = false;
   let pending: { id: string; finish(error?: GatewayError): void } | undefined;
+  /** Pictures asked of the worker, by request; unlike commands, several may wait at once. */
+  const images = new Map<string, (image: ImageData | GatewayError) => void>();
   const listeners = new Set<StateListener>();
 
   function notify() {
@@ -123,8 +134,8 @@ export function createBridge(binary: string, workspace: string, { generation, co
         }
         break;
       case "approval": {
-        const { request, tool, summary, input, requestedBy, sessionOption } = event;
-        updateTurn({ approval: { request, tool, summary, input, requestedBy, sessionOption } });
+        const { request, tool, summary, input, requestedBy, sessionOption, image } = event;
+        updateTurn({ approval: { request, tool, summary, input, requestedBy, sessionOption, image } });
         break;
       }
       case "plan":
@@ -139,6 +150,11 @@ export function createBridge(binary: string, workspace: string, { generation, co
       case "outcome":
         notices = event.notices;
         break;
+      case "image":
+        images.get(event.id)?.(event.mediaType && event.data
+          ? { mediaType: event.mediaType, bytes: Buffer.from(event.data, "base64") }
+          : new GatewayError(404, "This picture is no longer available."));
+        break;
       case "response":
         if (pending?.id === event.id) {
           pending.finish(event.error ? new GatewayError(409, event.error) : undefined);
@@ -152,6 +168,7 @@ export function createBridge(binary: string, workspace: string, { generation, co
     stopped = true;
     state = null;
     pending?.finish(error);
+    for (const finish of [...images.values()]) finish(error);
     notify();
   }
 
@@ -188,6 +205,23 @@ export function createBridge(binary: string, workspace: string, { generation, co
       return () => {
         listeners.delete(listener);
       };
+    },
+    /** A picture of the current conversation, also while a turn runs or a command waits. */
+    async image(file: string, small: boolean) {
+      snapshot();
+      if (images.size >= maxWaitingImages) throw new GatewayError(503, "Too many pictures were asked for at once. Try again.");
+      return new Promise<ImageData>((resolve, reject) => {
+        const id = randomUUID();
+        const finish = (image: ImageData | GatewayError) => {
+          clearTimeout(timeout);
+          images.delete(id);
+          if (image instanceof GatewayError) reject(image);
+          else resolve(image);
+        };
+        const timeout = setTimeout(() => finish(new GatewayError(504, "The picture took too long.")), 20_000);
+        images.set(id, finish);
+        worker.stdin.write(JSON.stringify({ id, action: "image", file, small }) + "\n");
+      });
     },
     async send(command: WorkerCommand) {
       if (pending) throw new GatewayError(409, "Another client is updating this workspace.");

@@ -23,7 +23,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     emit({ type: "response", id, error: null });
     emit({ type: "activity", phase: "tool", detail: "run_command" });
     emit({ type: "plan", plan });
-    emit({ type: "approval", request: 3, tool: "run_command", summary: "cargo test", input: "", requestedBy: null, sessionOption: "\`cargo test\` commands" });
+    emit({ type: "approval", request: 3, tool: "run_command", summary: "cargo test", input: "", requestedBy: null, sessionOption: "\`cargo test\` commands", image: { file: "question1.png", width: 4, height: 3 } });
+  } else if (action === "image") {
+    const { file, small } = JSON.parse(line);
+    if (file === "slow.png") return;
+    const found = file === "question1.png";
+    emit({ type: "image", id, mediaType: found ? "image/png" : null, data: found ? Buffer.from("small " + small).toString("base64") : null });
   } else if (action === "approve") {
     emit({ type: "approval_resolved", request: 3 });
     emit({ type: "response", id, error: null });
@@ -98,6 +103,19 @@ test("the bridge tells subscribers about each change and when the worker stops",
   assert.deepEqual(waiting.turn?.activity, { phase: "tool", detail: "run_command" });
   assert.equal(waiting.plan?.tasks[0]?.status, "active");
   assert.equal(waiting.turn?.approval?.sessionOption, "`cargo test` commands");
+  // Pictures are read while the turn waits, and change no state.
+  const asked = waiting.turn?.approval?.image;
+  assert.deepEqual(asked, { file: "question1.png", width: 4, height: 3 });
+  const [whole, small, missing] = await Promise.allSettled([
+    bridge.image("question1.png", false), bridge.image("question1.png", true), bridge.image("other.png", false),
+  ]);
+  assert(whole.status === "fulfilled" && small.status === "fulfilled" && missing.status === "rejected");
+  assert.equal(whole.value.mediaType, "image/png");
+  assert.equal(whole.value.bytes.toString(), "small false");
+  assert.equal(small.value.bytes.toString(), "small true");
+  assert.equal(missing.reason.status, 404);
+  assert.equal(bridge.snapshot(), waiting);
+  const unanswered = assert.rejects(bridge.image("slow.png", false), { status: 503 });
 
   await bridge.send({ action: "approve", request: 3, allow: true, scope: "session" });
   const finished = await until((state) => state?.turn === null);
@@ -118,4 +136,5 @@ test("the bridge tells subscribers about each change and when the worker stops",
   bridge.close();
   assert.equal(await stopped, null);
   assert.equal(seen.length, count);
+  await unanswered;
 });

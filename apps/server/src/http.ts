@@ -13,6 +13,8 @@ const assetTypes = new Map([
   [".js", "text/javascript; charset=utf-8"],
   [".css", "text/css; charset=utf-8"],
 ]);
+/** Pictures the worker keeps; nothing a browser would run. */
+const imageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const maxBodyBytes = 128 * 1024;
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
@@ -233,7 +235,7 @@ export function createHttpServer(
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
-    response.setHeader("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
+    response.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
 
     try {
       const url = new URL(request.url ?? "/", "http://localhost");
@@ -284,6 +286,14 @@ export function createHttpServer(
           const state = bridge.snapshot();
           if (url.searchParams.get("after") === state.revision) response.writeHead(204).end();
           else json(response, 200, clientState(state));
+          return;
+        }
+        const image = /^\/api\/images\/([a-z0-9]{1,64}\.[a-z]{3,4})$/.exec(url.pathname);
+        if (request.method === "GET" && image) {
+          const { mediaType, bytes } = await bridge.image(image[1], url.searchParams.get("size") === "small");
+          if (!imageTypes.has(mediaType)) throw new GatewayError(404, "This picture cannot be shown.");
+          response.writeHead(200, { "Content-Type": mediaType, "Content-Length": bytes.length });
+          response.end(bytes);
           return;
         }
         if (request.method === "POST" && url.pathname === "/api/command") {
