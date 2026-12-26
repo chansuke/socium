@@ -174,6 +174,11 @@ model. Models whose names end in `-spot` need an account tier with access to
 
 ### Wire formats
 
+On every wire, the `vision` feature marks a model that reads images: those a
+tool returns are sent to it. Built-in Claude models have it, and
+`socium models import` adds it from the catalog; add it by hand to a model you
+imported or wrote before. On `google` it needs Gemini 3 or later.
+
 - `wire = "anthropic"` speaks Anthropic Messages. Anthropic extensions
   (adaptive thinking, effort, eager tool input streaming, the built-in text
   editor tool type, and prompt caching) are sent only to models whose
@@ -353,6 +358,11 @@ sandbox = "read-only"
   server offers at most 64 tools and 128 KiB of descriptions and schemas, and
   all servers together 100 tools and 256 KiB; the tools beyond that, in the
   order the server lists them, are left out with one warning per server.
+- Images a tool returns (PNG, JPEG, WebP, or GIF, at most 8 per result) are
+  shown to a model whose `features` list `vision`, scaled down to 2000 pixels
+  on the longer side. They are kept in `.socium/sessions/<id>/images/`, are
+  sent again with every request until the history is compacted, and are deleted
+  with the session. Another model is told that an image was left out.
 - `url` is the server's MCP endpoint, used as written. It must use https;
   plain http is accepted only for localhost and loopback addresses. It may not
   contain credentials, a query, or a fragment. `headers` are sent with every
