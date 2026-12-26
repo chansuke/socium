@@ -6,6 +6,7 @@ mod access;
 pub mod activity;
 mod activity_log;
 mod approval;
+pub mod computer;
 mod control;
 mod dispatch;
 mod execution;

@@ -15,7 +15,7 @@ Test code is not checked.
 
 | Layer | Modules | What they hold |
 |---|---|---|
-| 0 | `constants`, `host`, `tool_error` | Fixed values, the process environment and host paths, the tool error type |
+| 0 | `computer`, `constants`, `host`, `tool_error` | The X11 desktop: its picture with other applications painted over, and input checked against its receiver; fixed values, the process environment and host paths, the tool error type |
 | 1 | `conversation`, `models` | Messages, content blocks, tool definitions and requests; the model registry and prices |
 | 2 | `state`, `providers` | Files under `.socium/`, written atomically and under a lock; the wire formats and streams of each provider |
 | 3 | `plan`, `settings`, `error`, `images` | The agent's plan; `config.toml`; the agent error; images in tool results, checked, scaled, and kept in a session's files |
