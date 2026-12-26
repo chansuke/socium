@@ -1,0 +1,11 @@
+description = "A desktop control request names the application, what is allowed in it, and the session option"
+fixture = "desktop approval"
+
+[[step]]
+expect = [
+  "use `Gedit` on your desktop",
+  "Outside the sandbox",
+  "left_click, type \"Title\"",
+  "❯ 1. Allow once",
+  "the application `Gedit`",
+]

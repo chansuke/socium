@@ -166,13 +166,17 @@ async fn main() -> Result<()> {
         .and_then(|arg| Some(Path::new(&arg).file_name()?.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "socium".to_string());
     let args = args.collect::<Vec<_>>();
-    if args == ["--client-bridge"] {
-        return client_bridge::run().await;
+    if let [first, rest @ ..] = &args[..]
+        && first == "--client-bridge"
+        && (rest.is_empty() || rest == ["--computer"])
+    {
+        return client_bridge::run(!rest.is_empty()).await;
     }
     let cli::Args {
         launch,
         print,
         skip_permissions,
+        computer,
     } = match cli::parse(args) {
         Ok(cli::Args {
             launch: Launch::Help,
@@ -211,7 +215,14 @@ async fn main() -> Result<()> {
     if skip_permissions {
         agent.skip_approvals();
     }
+    let desktop = computer
+        .then(|| agent.set_computer(true))
+        .transpose()
+        .map_err(|err| eyre!(err.to_string()))?;
     let mut app = App::new(agent)?;
+    if let Some(message) = desktop {
+        app.push_message(transcript::Speaker::System, message);
+    }
     if pick_session {
         app.open_session_picker();
     }

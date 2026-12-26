@@ -10,6 +10,8 @@ pub(crate) struct Args {
     pub(crate) print: Option<Print>,
     /// `--dangerously-skip-permissions`: no tool call asks for approval.
     pub(crate) skip_permissions: bool,
+    /// `--computer`: start with desktop control on.
+    pub(crate) computer: bool,
 }
 
 /// `-p [PROMPT] [--output-format FMT]`.
@@ -94,7 +96,9 @@ pub(crate) fn usage(program: &str) -> String {
                --dangerously-skip-permissions\n                     \
                               Run every tool call without asking, commits and\n                     \
                               edits to files host tools run included. Deny\n                     \
-                              rules and the sandbox still apply.\n  \
+                              rules and the sandbox still apply. Desktop\n                     \
+                              control asks all the same.\n      \
+               --computer    Start with desktop control on, as /computer does\n  \
            -h, --help         Show this help\n  \
            -V, --version      Show the version\n\
          \n\
@@ -121,6 +125,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             launch: Launch::Version,
             print: None,
             skip_permissions: false,
+            computer: false,
         });
     }
     if args.first().is_some_and(|arg| arg == "models") {
@@ -128,6 +133,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             launch,
             print: None,
             skip_permissions: false,
+            computer: false,
         });
     }
     let mut args = args.into_iter().peekable();
@@ -136,6 +142,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             launch,
             print: None,
             skip_permissions: false,
+            computer: false,
         });
     }
     let mut launch = None;
@@ -143,6 +150,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut prompt = None;
     let mut format = None;
     let mut skip_permissions = false;
+    let mut computer = false;
     let set = |next: Launch, launch: &mut Option<Launch>| match launch {
         Some(Launch::Help) => Ok(()),
         Some(_) if next != Launch::Help => {
@@ -163,6 +171,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             }
             "-p" | "--print" => print = true,
             "--dangerously-skip-permissions" => skip_permissions = true,
+            "--computer" => computer = true,
             "--output-format" => {
                 let value = args
                     .next()
@@ -193,7 +202,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             launch,
             print: None,
             skip_permissions,
+            computer,
         });
+    }
+    if computer {
+        return Err("--computer cannot be used with --print: no one could answer".to_string());
     }
     if launch == Launch::Resume(None) {
         return Err("--print cannot open the session picker; give --resume an ID".to_string());
@@ -203,6 +216,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         launch,
         print: Some(Print { prompt, format }),
         skip_permissions,
+        computer,
     })
 }
 
@@ -321,6 +335,7 @@ mod tests {
                 launch: Launch::New,
                 print,
                 skip_permissions: false,
+                computer: false,
             })
         };
         assert_eq!(
@@ -338,6 +353,7 @@ mod tests {
                 launch: Launch::Continue,
                 print: print(Some("go on"), OutputFormat::Text),
                 skip_permissions: false,
+                computer: false,
             })
         );
         assert_eq!(
@@ -388,6 +404,13 @@ mod tests {
             skips(&["-p", "q", "--dangerously-skip-permissions"]),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn desktop_control_starts_only_where_someone_can_answer() {
+        assert!(!printed(&[]).unwrap().computer);
+        assert!(printed(&["-c", "--computer"]).unwrap().computer);
+        assert!(printed(&["--computer", "-p", "q"]).is_err());
     }
 
     #[test]
@@ -456,6 +479,7 @@ mod tests {
                 launch: Launch::Mcp(command),
                 print: None,
                 skip_permissions: false,
+                computer: false,
             })
         };
         assert_eq!(

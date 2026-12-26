@@ -64,9 +64,14 @@ impl ApprovalScope {
     clippy::print_stderr,
     reason = "stdout carries the protocol, and the gateway passes stderr through to its own"
 )]
-pub(crate) async fn run() -> color_eyre::Result<()> {
+pub(crate) async fn run(computer: bool) -> color_eyre::Result<()> {
     let mut agent = AgentService::from_current_dir(SessionStart::Continue)?;
     agent.wait_for_sandbox()?;
+    // Only whoever starts the gateway on the host can turn it on: clients
+    // have no command for it.
+    if computer {
+        eprintln!("{}", agent.set_computer(true)?);
+    }
     agent.task_control().enable_interactive_approval();
     let (send, mut receive) = mpsc::channel(16);
     std::thread::spawn(move || {
