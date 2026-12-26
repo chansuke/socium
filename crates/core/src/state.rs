@@ -471,7 +471,7 @@ fn held_locks() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The workspace lock, held until dropped.
+/// A lock file, held until dropped.
 #[derive(Debug)]
 pub(crate) struct WorkspaceLock {
     file: fs::File,
@@ -485,7 +485,16 @@ impl Drop for WorkspaceLock {
 }
 
 pub(crate) fn lock_workspace(root: &Path) -> io::Result<WorkspaceLock> {
-    let path = workspace_state_path(root, "session.lock")?;
+    lock_file(
+        workspace_state_path(root, "session.lock")?,
+        "Workspace session",
+        "exit it or run socium in another directory",
+    )
+}
+
+/// Takes the lock at `path`, whose directory exists. An error names `what`
+/// is in use, and the `remedy`.
+pub(crate) fn lock_file(path: PathBuf, what: &str, remedy: &str) -> io::Result<WorkspaceLock> {
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -499,10 +508,10 @@ pub(crate) fn lock_workspace(root: &Path) -> io::Result<WorkspaceLock> {
     check_state_file(&file.metadata()?)?;
     let in_use = |pid: Option<u32>| {
         Error::other(match pid {
-            Some(pid) => format!(
-                "Workspace session is already in use by another socium (PID {pid}); exit it or run socium in another directory"
-            ),
-            None => "Workspace session is already in use by another socium".to_string(),
+            Some(pid) => {
+                format!("{what} is already in use by another socium (PID {pid}); {remedy}")
+            }
+            None => format!("{what} is already in use by another socium"),
         })
     };
     let deadline = Instant::now() + LOCK_RELEASE_WAIT;
@@ -522,9 +531,7 @@ pub(crate) fn lock_workspace(root: &Path) -> io::Result<WorkspaceLock> {
                 wait_before_retrying_lock();
             }
             Err(fs::TryLockError::Error(e)) => {
-                return Err(Error::other(format!(
-                    "Workspace session cannot be locked: {e}"
-                )));
+                return Err(Error::other(format!("{what} cannot be locked: {e}")));
             }
         }
     }

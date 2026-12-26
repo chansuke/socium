@@ -92,12 +92,39 @@ impl TaskControl {
         }
         false
     }
+    /// Whether the user is being asked, so their keys are an answer.
+    pub(crate) fn is_asking(&self) -> bool {
+        self.0
+            .approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
     /// Whether the user allowed `wanted` for this session.
     pub(crate) fn is_granted(&self, wanted: &Grant) -> bool {
         grants_cover(
             &self.0.grants.lock().unwrap_or_else(|e| e.into_inner()),
             wanted,
         )
+    }
+    /// Allows `grant` for this session, as part of something else the user
+    /// approved.
+    pub(crate) fn grant(&self, grant: Grant) {
+        if !self.is_granted(&grant) {
+            self.0
+                .grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(grant);
+        }
+    }
+    /// Forgets which applications the user allowed.
+    pub(crate) fn revoke_apps(&self) {
+        self.0
+            .grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|grant| !matches!(grant, Grant::App(_)));
     }
     /// Asks the user and waits for the answer or a cancellation; there is
     /// no deadline, so a user who stepped away is not taken as a refusal.

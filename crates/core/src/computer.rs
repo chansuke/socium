@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 
 mod keys;
-#[cfg(target_os = "linux")]
 pub mod x11;
 
 pub use keys::Chord;
@@ -59,7 +58,7 @@ pub trait Guard {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DesktopError {
     /// The input would have reached something it may not.
     #[error("{0}")]

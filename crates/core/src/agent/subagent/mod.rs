@@ -126,7 +126,9 @@ pub(crate) fn run_subagent<'a>(
             .iter()
             // An MCP tool the type names that no server offers is left out
             // (ADR 32).
-            .filter(|tool| kind.tools.allows(tool.name()))
+            .filter(|tool| {
+                kind.tools.allows(tool.name()) && !crate::desktop::is_desktop_tool(tool.name())
+            })
             .cloned()
             .collect::<Vec<_>>();
         let system = format!(
@@ -136,6 +138,7 @@ pub(crate) fn run_subagent<'a>(
         let child = TurnContext {
             system: &system,
             tools: &tools,
+            desktop: None,
             ..child
         };
         let (root, session) = (ctx.workspace_root, ctx.session_id);

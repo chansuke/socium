@@ -184,6 +184,7 @@ where
             edit_origin: None,
             mcp: None,
             images: None,
+            desktop: None,
         },
         on_progress,
         &mut |_| Ok(()),
@@ -513,6 +514,7 @@ mod tests {
                 edit_origin: None,
                 mcp: Some(registry),
                 images: None,
+                desktop: None,
             },
             &mut |event| on_progress(event),
             &mut |authorization| {

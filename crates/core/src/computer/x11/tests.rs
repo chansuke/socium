@@ -21,13 +21,13 @@ use x11rb::wrapper::ConnectionExt as _;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// An X server without a screen, ended when dropped.
-struct Server {
+pub(crate) struct Server {
     process: Child,
-    display: String,
+    pub(crate) display: String,
 }
 
 impl Server {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let mut process = Command::new("Xvfb")
             .args(["-displayfd", "1", "-screen", "0", "800x600x24"])
             .args(["-nolisten", "tcp", "-noreset"])
@@ -56,7 +56,7 @@ impl Server {
         x11rb::connect(Some(&self.display)).unwrap().0
     }
 
-    fn app(&self, class: &str, area: Rect, color: u32) -> TestApp {
+    pub(crate) fn app(&self, class: &str, area: Rect, color: u32) -> TestApp {
         TestApp::open(self.connect(), class, area, color)
     }
 }
@@ -69,13 +69,13 @@ impl Drop for Server {
 }
 
 /// An application with one window.
-struct TestApp {
-    connection: RustConnection,
-    window: Window,
+pub(crate) struct TestApp {
+    pub(crate) connection: RustConnection,
+    pub(crate) window: Window,
 }
 
 impl TestApp {
-    fn open(connection: RustConnection, class: &str, area: Rect, color: u32) -> Self {
+    pub(crate) fn open(connection: RustConnection, class: &str, area: Rect, color: u32) -> Self {
         let root = connection.setup().roots[0].root;
         Self::open_in(connection, root, class, area, color)
     }
@@ -125,7 +125,7 @@ impl TestApp {
         Self { connection, window }
     }
 
-    fn focus(&self) {
+    pub(crate) fn focus(&self) {
         self.connection
             .set_input_focus(InputFocus::PARENT, self.window, x11rb::CURRENT_TIME)
             .unwrap()
@@ -145,7 +145,7 @@ impl TestApp {
     }
 
     /// The buttons that went down and up here so far.
-    fn buttons(&self) -> Vec<(char, u8, u16)> {
+    pub(crate) fn buttons(&self) -> Vec<(char, u8, u16)> {
         self.events()
             .into_iter()
             .filter_map(|event| match event {
@@ -156,7 +156,7 @@ impl TestApp {
             .collect()
     }
 
-    fn events(&self) -> Vec<Event> {
+    pub(crate) fn events(&self) -> Vec<Event> {
         // The reply comes after every event the server sent before it.
         self.connection.get_input_focus().unwrap().reply().unwrap();
         std::iter::from_fn(|| self.connection.poll_for_event().unwrap()).collect()
@@ -222,7 +222,7 @@ fn full(class: &'static str) -> Allowed {
     Allowed(vec![(class, Access::Full)])
 }
 
-fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+pub(crate) fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
     Rect {
         x,
         y,
@@ -845,8 +845,11 @@ fn asking_to_activate_a_window_needs_permission_too() {
         .unwrap()
         .check()
         .unwrap();
-    blocked(desktop.activate(&window, &Allowed(vec![("Editor", Access::View)])));
-    desktop.activate(&window, &full("Editor")).unwrap();
+    blocked(desktop.activate(&window, &full("Other")));
+    // Coming to the front is no input.
+    desktop
+        .activate(&window, &Allowed(vec![("Editor", Access::View)]))
+        .unwrap();
     watcher.get_input_focus().unwrap().reply().unwrap();
     let asked: Vec<_> = std::iter::from_fn(|| watcher.poll_for_event().unwrap())
         .filter_map(|event| match event {

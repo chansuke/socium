@@ -8,6 +8,7 @@ mod activity_log;
 mod approval;
 pub mod computer;
 mod control;
+mod desktop;
 mod dispatch;
 mod execution;
 pub mod host;
@@ -321,6 +322,8 @@ pub struct AgentService {
     /// Why a server or a tool was left out, kept from a startup that
     /// settled before a turn until the next turn reports it.
     mcp_warnings: Vec<String>,
+    /// Desktop control, while the user has it on.
+    desktop: Option<Arc<desktop::DesktopControl>>,
     verify_before_stop: bool,
 }
 
@@ -600,6 +603,7 @@ impl AgentService {
             sandbox: SandboxCheck::Passed,
             mcp: McpStartup::Ready(None),
             mcp_warnings: Vec::new(),
+            desktop: None,
             verify_before_stop: true,
         };
         service.context_window_override = service.limit_override("CONTEXT_WINDOW_TOKENS");
@@ -1105,6 +1109,58 @@ impl AgentService {
         if let Some(registry) = self.mcp.registry() {
             self.tools.extend(registry.definitions().iter().cloned());
         }
+        if self.desktop.is_some() && self.active_model.features.vision {
+            self.tools.extend(desktop::tool_definitions());
+        }
+    }
+
+    /// Whether the user has desktop control on.
+    pub fn computer_enabled(&self) -> bool {
+        self.desktop.is_some()
+    }
+
+    /// Turns desktop control on or off for this session (ADR 28), and
+    /// returns what to tell the user.
+    pub fn set_computer(&mut self, on: bool) -> Result<String, AgentError> {
+        if on == self.desktop.is_some() {
+            let state = if on { "on" } else { "off" };
+            return Ok(format!("Desktop control is already {state}"));
+        }
+        self.ensure_state_lock()?;
+        let refuse = |reason: String| AgentError::from(Error::other(reason));
+        if on {
+            let settings = self.settings.computer.as_ref().ok_or_else(|| {
+                refuse("Desktop control is not enabled: set enabled = true under [computer] in config.toml and restart".into())
+            })?;
+            if !self.active_model.features.vision {
+                return Err(refuse(format!(
+                    "'{}' does not read images, which desktop control needs. Choose a model with the vision feature",
+                    self.active_model.alias
+                )));
+            }
+            let desktop = desktop::DesktopControl::start(
+                settings,
+                &self.workspace_root,
+                self.env.as_ref(),
+                &self.control,
+            )
+            .map_err(refuse)?;
+            self.desktop = Some(Arc::new(desktop));
+        } else {
+            // Ends the programs it started and gives up the desktop.
+            self.desktop = None;
+            self.control.revoke_apps();
+        }
+        self.apply_model_limits();
+        // Thinking is accepted only after the tools it was written with.
+        if crate::conversation::strip_thinking(&mut self.messages) > 0 {
+            self.persist_state()?;
+        }
+        Ok(if on {
+            "Desktop control is on. The model asks before it uses an application, and your windows that it may not use are gray in its screenshots. Escape stops it; moving the mouse or typing interrupts it. /computer off turns it off".into()
+        } else {
+            "Desktop control is off, and no application is allowed any more".into()
+        })
     }
 
     /// User subagent types and every registered model whose provider can
@@ -1227,6 +1283,11 @@ impl AgentService {
         self.estimate_scale = 1.0;
         warnings.extend(self.provider.startup_warnings());
         warnings.extend(self.limit_problem());
+        if self.desktop.is_some() && !self.active_model.features.vision {
+            warnings.push(format!(
+                "{alias} does not read images, so it cannot use the desktop"
+            ));
+        }
         let needs_compaction = match self.history_pressure()? {
             Some((history, budget)) => {
                 warnings.push(format!(
@@ -1918,6 +1979,8 @@ impl AgentService {
             turn_id,
         };
         let client = self.client.get()?;
+        // However the turn ends, nothing stays held down.
+        let _desktop_turn = self.desktop.clone().map(desktop::DesktopTurn);
         let mut rounds_done = 0;
         let mut verifier = crate::agent::verify::TurnVerificationTracker::new();
         // What the model said before its history was last summarized.
@@ -1970,6 +2033,7 @@ impl AgentService {
                 clock,
                 web_search: self.web_search.as_ref(),
                 mcp: self.mcp.registry(),
+                desktop: self.desktop.as_ref(),
                 vision: self.active_model.features.vision,
                 verify_before_stop: self.verify_before_stop,
             };
@@ -2933,6 +2997,92 @@ mod tests {
             crate::session::delete_session_dir(workspace.path(), &service.session_id).unwrap();
             assert!(!images.exists());
         }
+    }
+
+    /// ADR 28 end to end: only the user's switch offers the tools, which ask
+    /// also when approvals are skipped, and show the model the screen.
+    #[tokio::test]
+    async fn the_desktop_is_offered_only_while_the_user_has_it_on() {
+        let server = crate::computer::x11::tests::Server::start();
+        let app = server.app(
+            "Editor",
+            crate::computer::x11::tests::rect(0, 0, 100, 100),
+            0,
+        );
+        let workspace = make_temp_dir("desktop_turn");
+        let home = make_temp_dir("desktop_home");
+        let provider = ScriptedProvider::new(vec![
+            Ok(text_provider_response("Hello.", None)),
+            Ok(crate::providers::ProviderResponse {
+                message: crate::conversation::AgentMessageResponse {
+                    content: vec![ContentBlock::ToolUse {
+                        id: "c1".into(),
+                        name: "computer".into(),
+                        input: json!({"actions": [{"action": "left_click", "coordinate": [50, 50]}]}),
+                    }],
+                    ..Default::default()
+                },
+                streamed_text: false,
+                usage: None,
+            }),
+            Ok(text_provider_response("Clicked.", None)),
+            Ok(text_provider_response("Off.", None)),
+        ]);
+        let requests = provider.recorded_requests.clone();
+        let mut service =
+            service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+        let (display, home) = (server.display.clone(), home.path().display().to_string());
+        service.env = std::sync::Arc::new(move |name| match name {
+            "DISPLAY" => Some(display.clone()),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        });
+        let refused = service.set_computer(true).unwrap_err().to_string();
+        assert!(refused.contains("[computer]"), "{refused}");
+        let (settings, _) = crate::Settings::from_toml("[computer]\nenabled = true", None).unwrap();
+        service.install_settings(settings);
+        service.active_model.features.vision = false;
+        let refused = service.set_computer(true).unwrap_err().to_string();
+        assert!(refused.contains("does not read images"), "{refused}");
+        service.active_model.features.vision = true;
+        service.skip_approvals();
+        let control = service.task_control();
+        control.enable_interactive_approval();
+
+        service.submit("hello".into()).await.unwrap();
+        service.set_computer(true).unwrap();
+        let mut asked = 0;
+        service
+            .submit_with_progress("click".into(), |event| {
+                if let crate::AgentProgress::ApprovalRequested { request_id, .. } = event {
+                    asked += 1;
+                    assert!(control.answer(request_id, crate::ApprovalAnswer::AllowForSession));
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(asked, 1);
+        assert_eq!(app.buttons().len(), 2);
+        service.set_computer(false).unwrap();
+        service.submit("stop".into()).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let offered = |request: usize| {
+            requests[request]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .filter(|name| name.starts_with("computer"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(offered(0).is_empty());
+        assert_eq!(offered(1), ["computer", "computer_app"]);
+        assert!(offered(3).is_empty());
+        let messages = requests[2]["messages"].as_array().unwrap();
+        let result = &messages.last().unwrap()["content"][0]["content"];
+        assert_eq!(result[1]["media_type"], "image/png", "{result}");
     }
 
     #[test]

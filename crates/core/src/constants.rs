@@ -134,6 +134,8 @@ pub(crate) const HUMAN_APPROVED: &str = "human-approved";
 pub(crate) const ALLOWED_BY_POLICY: &str = "allowed-by-policy";
 pub(crate) const WORKSPACE_FILE_POLICY: &str = "workspace-file-policy";
 pub(crate) const APPROVALS_SKIPPED: &str = "approvals-skipped";
+/// Desktop control, which asks about each application while it runs.
+pub(crate) const APPROVED_PER_APPLICATION: &str = "approved-per-application";
 /// The variable that names the directory of user-defined subagent types.
 pub(crate) const AGENTS_DIR_ENV: &str = "SOCIUM_AGENTS_DIR";
 /// The first line of a tool result whose commit left other changes behind.

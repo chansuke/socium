@@ -92,6 +92,9 @@ pub struct Settings {
     /// `[memory] session_summaries`: the conversation is summarized in the
     /// background and the next new session starts with the summary.
     pub(crate) session_summaries: bool,
+    /// `[computer]`: lets the user turn desktop control on for a session;
+    /// `None` unless enabled.
+    pub(crate) computer: Option<ComputerSettings>,
     /// `[mcp.servers.<name>]`: MCP servers Socium starts on the host or
     /// connects to, in name order, the disabled ones left out.
     pub(crate) mcp_servers: Vec<McpServerSettings>,
@@ -106,6 +109,16 @@ pub struct Settings {
 pub(crate) struct WebSearchSettings {
     /// The Search API root, normalized without a trailing slash.
     pub(crate) base_url: String,
+}
+
+/// `[computer]` in config.toml (ADR 28). Applications are named by the path
+/// or file name of their program, or by their name in the desktop's menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ComputerSettings {
+    /// Used without asking.
+    pub(crate) allow_apps: Vec<String>,
+    /// Refused without asking.
+    pub(crate) deny_apps: Vec<String>,
 }
 
 /// One `[mcp.servers.<name>]` table (ADR 29, ADR 30).
@@ -539,7 +552,20 @@ struct RawFile {
     #[serde(default)]
     memory: RawMemory,
     #[serde(default)]
+    computer: RawComputer,
+    #[serde(default)]
     mcp: RawMcp,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawComputer {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    allow_apps: Vec<String>,
+    #[serde(default)]
+    deny_apps: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -906,6 +932,18 @@ impl Settings {
                     .map_err(|err| format!("web_search.{err}"))
             })
             .transpose()?;
+        for (key, apps) in [
+            ("allow_apps", &raw.computer.allow_apps),
+            ("deny_apps", &raw.computer.deny_apps),
+        ] {
+            if apps.iter().any(|app| app.trim().is_empty()) {
+                return Err(format!("computer.{key} holds an empty name"));
+            }
+        }
+        let computer = raw.computer.enabled.then_some(ComputerSettings {
+            allow_apps: raw.computer.allow_apps,
+            deny_apps: raw.computer.deny_apps,
+        });
         let mut mcp_servers = Vec::new();
         let mut mcp_disabled = Vec::new();
         for (name, server) in raw.mcp.servers {
@@ -922,6 +960,7 @@ impl Settings {
                 web_search,
                 memory: raw.memory.enabled,
                 session_summaries: raw.memory.session_summaries,
+                computer,
                 mcp_servers,
                 mcp_disabled,
                 source: None,
@@ -961,6 +1000,16 @@ impl Settings {
                 "memory.session_summaries = true: longer conversations are summarized with the compaction model, and the next new session starts with the summary"
                     .into(),
             );
+        }
+        if let Some(computer) = &self.computer {
+            let mut line = "computer.enabled = true: /computer lets the model see and operate applications you allow, outside the sandbox".to_string();
+            if !computer.allow_apps.is_empty() {
+                line.push_str(&format!(
+                    "; without asking: {}",
+                    computer.allow_apps.join(", ")
+                ));
+            }
+            lines.push(line);
         }
         for server in &self.mcp_servers {
             lines.push(match &server.transport {
@@ -1691,6 +1740,21 @@ mod tests {
             Settings::from_toml("[memory]\nsession_summaries = true", None).unwrap();
         assert!(!summaries.memory && summaries.session_summaries);
         assert!(summaries.summary()[0].contains("session_summaries"));
+    }
+
+    #[test]
+    fn desktop_control_is_off_unless_turned_on_and_startup_names_who_is_not_asked_about() {
+        let (off, _) = Settings::from_toml("[computer]\nallow_apps = [\"gedit\"]", None).unwrap();
+        assert!(off.computer.is_none() && off.summary().is_empty());
+        let (on, _) = Settings::from_toml(
+            "[computer]\nenabled = true\nallow_apps = [\"gedit\"]\ndeny_apps = [\"Slack\"]",
+            None,
+        )
+        .unwrap();
+        assert_eq!(on.computer.as_ref().unwrap().deny_apps, ["Slack"]);
+        assert!(on.summary()[0].contains("without asking: gedit"));
+        let err = Settings::from_toml("[computer]\ndeny_apps = [\" \"]", None).unwrap_err();
+        assert!(err.contains("deny_apps"), "{err}");
     }
 
     #[test]
