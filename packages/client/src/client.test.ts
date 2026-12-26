@@ -465,6 +465,28 @@ test("unsubscribing closes the stream and stops reconnecting", async (context) =
   assert.equal(host.calls.length, 1);
 });
 
+test("a picture is fetched with the token, whole or small, and a 401 for it is final", async () => {
+  let status = 200;
+  const host = fakeHost(() => status === 200
+    ? new Response("pixels", { headers: { "Content-Type": "image/png" } })
+    : json(status, { error: "This picture is no longer available." }));
+  const client = createClient("https://socium.test", "secret-token", host.fetchRequest);
+  const blob = await client.image("0a.png");
+  assert.equal(blob.type, "image/png");
+  assert.equal(await blob.text(), "pixels");
+  await client.image("0a.png", { small: true });
+  assert.deepEqual(host.calls.map(({ url }) => url), [
+    "https://socium.test/api/images/0a.png", "https://socium.test/api/images/0a.png?size=small",
+  ]);
+  assert.equal(new Headers(host.calls[0]?.init.headers).get("Authorization"), "Bearer secret-token");
+  status = 404;
+  await assert.rejects(client.image("0a.png"), { message: "This picture is no longer available." });
+  assert.equal(client.getSnapshot().tokenRejected, false);
+  status = 401;
+  await assert.rejects(client.image("0a.png"));
+  assert.equal(client.getSnapshot().tokenRejected, true);
+});
+
 test("the host lists and revokes paired devices", async () => {
   const device = { id: "device-1", createdAt: "2026-11-20T00:00:00.000Z", lastUsedAt: null };
   const host = fakeHost((call, path) => {

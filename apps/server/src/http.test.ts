@@ -52,6 +52,10 @@ function fakeBridge(initial: WorkspaceState, send: (command: WorkerCommand) => P
         listeners.delete(listener);
       };
     },
+    async image(file: string, small: boolean) {
+      if (file === "gone.png") throw new GatewayError(404, "This picture is no longer available.");
+      return { mediaType: file.endsWith(".svg") ? "image/svg+xml" : "image/png", bytes: Buffer.from(`${file} ${small}`) };
+    },
     async send(command: WorkerCommand) {
       await send(command);
       return this.snapshot();
@@ -173,7 +177,7 @@ test("gateway gates commands by access token, conversation, turn, and exact appr
     id: "turn-2",
     messages: [],
     draft: "",
-    approval: { request: 1, tool: "example", summary: "", input: "Details", requestedBy: null, sessionOption: null },
+    approval: { request: 1, tool: "example", summary: "", input: "Details", requestedBy: null, sessionOption: null, image: null },
     activity: { phase: "approval", detail: "example" },
   };
   assert.equal((await send({ action: "new" })).status, 409);
@@ -184,12 +188,31 @@ test("gateway gates commands by access token, conversation, turn, and exact appr
   assert.equal((await send({ action: "approve", turn: "turn-2", request: 1, allow: false })).status, 200);
   assert.deepEqual(commands.at(-1), { action: "approve", request: 1, allow: false, scope: "once" });
 
-  state.turn.approval = { request: 2, tool: "run_command", summary: "cargo test", input: "", requestedBy: null, sessionOption: "`cargo test` commands" };
+  state.turn.approval = { request: 2, tool: "run_command", summary: "cargo test", input: "", requestedBy: null, sessionOption: "`cargo test` commands", image: null };
   const approve = (answer: object) => send({ action: "approve", turn: "turn-2", request: 2, ...answer });
   assert.equal((await approve({ allow: true, scope: "forever" })).status, 400);
   assert.equal((await approve({ allow: false, scope: "session" })).status, 400);
   assert.equal((await approve({ allow: true, scope: "session" })).status, 200);
   assert.deepEqual(commands.at(-1), { action: "approve", request: 2, allow: true, scope: "session" });
+});
+
+test("a picture goes only to a client with a token, by a plain name, and is never cached", async (context) => {
+  const token = "client-gateway-test-token";
+  const base = await listen(context, createHttpServer(fakeBridge(workspaceState()), token, tmpdir()));
+  const get = (path: string, headers: Record<string, string> = { Authorization: `Bearer ${token}` }) =>
+    fetch(`${base}/images/${path}`, { headers });
+
+  assert.equal((await get("0a.png", {})).status, 401);
+  assert.equal((await get("0a.png", { Authorization: "Bearer wrong" })).status, 401);
+  const whole = await get("0a.png");
+  assert.equal(whole.status, 200);
+  assert.equal(whole.headers.get("content-type"), "image/png");
+  assert.equal(whole.headers.get("cache-control"), "no-store");
+  assert.equal(await whole.text(), "0a.png false");
+  assert.equal(await (await get("0a.png?size=small")).text(), "0a.png true");
+  for (const path of ["gone.png", "..%2Fconversation.json", "%2Fetc%2Fpasswd", "a.svg", ""]) {
+    assert.equal((await get(path)).status, 404, path);
+  }
 });
 
 test("pairing codes are issued by the host and exchanged once for a device token", async (context) => {

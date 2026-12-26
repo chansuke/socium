@@ -192,14 +192,25 @@ export function createClient(base: string, token: string, fetchRequest = fetch, 
     return response;
   }
 
+  /** `requestBody` for JSON. */
+  function requestJson<T>(path: string, options: RequestInit, signal?: AbortSignal, milliseconds?: number) {
+    return requestBody(path, options, (response) => response.json() as Promise<T>, signal, milliseconds);
+  }
+
   /**
-   * `request` and its JSON body, or null for a 204, with a deadline, without
-   * `AbortSignal.timeout`, which React Native lacks, that also stops when
-   * `signal` aborts or any request gets a 401. All three cover the body as
-   * well as the headers, so a body that stalls after its headers fails too,
-   * and nothing is left to settle.
+   * `request` and its body as `read` gives it, or null for a 204, with a
+   * deadline, without `AbortSignal.timeout`, which React Native lacks, that
+   * also stops when `signal` aborts or any request gets a 401. All three
+   * cover the body as well as the headers, so a body that stalls after its
+   * headers fails too, and nothing is left to settle.
    */
-  async function requestJson<T>(path: string, options: RequestInit, signal?: AbortSignal, milliseconds = 10_000): Promise<T | null> {
+  async function requestBody<T>(
+    path: string,
+    options: RequestInit,
+    read: (response: Response) => Promise<T>,
+    signal?: AbortSignal,
+    milliseconds = 10_000,
+  ): Promise<T | null> {
     signal?.throwIfAborted();
     const controller = new AbortController();
     const stopped = new Promise<never>((_resolve, reject) => {
@@ -215,7 +226,7 @@ export function createClient(base: string, token: string, fetchRequest = fetch, 
     try {
       const response = await Promise.race([request(path, { ...options, signal: controller.signal }), stopped]);
       if (response.status === 204) return null;
-      return await Promise.race([response.json() as Promise<T>, stopped]);
+      return await Promise.race([read(response), stopped]);
     } finally {
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
@@ -380,6 +391,16 @@ export function createClient(base: string, token: string, fetchRequest = fetch, 
      */
     async revokeDevice(id: string, signal?: AbortSignal) {
       await requestJson(`devices/${encodeURIComponent(id)}`, { method: "DELETE" }, signal);
+    },
+    /**
+     * A picture that a message or an approval names; `small` asks for one
+     * scaled down for a phone. Stops when `signal` aborts.
+     */
+    async image(file: string, { small = false, signal }: { small?: boolean; signal?: AbortSignal } = {}) {
+      const path = `images/${encodeURIComponent(file)}${small ? "?size=small" : ""}`;
+      const blob = await requestBody(path, {}, (response) => response.blob(), signal, 30_000);
+      if (!blob) throw new Error("The host did not send the picture.");
+      return blob;
     },
     async send(command: Command) {
       const workspace = status.workspace;
