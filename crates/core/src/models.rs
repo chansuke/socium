@@ -108,8 +108,8 @@ impl ProviderConfig {
     }
 }
 
-/// Anthropic extensions sent only to models that list them, so a
-/// compatible endpoint never receives fields it would reject or ignore.
+/// Extensions sent only to models that list them, so a compatible endpoint
+/// never receives fields it would reject or ignore.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ModelFeatures {
     pub(crate) adaptive_thinking: bool,
@@ -119,15 +119,20 @@ pub(crate) struct ModelFeatures {
     /// Top-level `cache_control`: the API caches the request up to its last
     /// block, so each round re-reads the shared history at the cache price.
     pub(crate) prompt_caching: bool,
+    /// Chat Completions only: the endpoint takes back the
+    /// `reasoning_content` it streamed, so the history keeps it.
+    pub(crate) reasoning_content: bool,
 }
 
 impl ModelFeatures {
+    /// Every feature of Anthropic's own API.
     pub(crate) const ALL: Self = Self {
         adaptive_thinking: true,
         effort: true,
         eager_input_streaming: true,
         anthropic_text_editor: true,
         prompt_caching: true,
+        reasoning_content: false,
     };
 
     fn parse(names: &[String]) -> Result<Self, String> {
@@ -139,9 +144,10 @@ impl ModelFeatures {
                 "eager_input_streaming" => &mut features.eager_input_streaming,
                 "anthropic_text_editor" => &mut features.anthropic_text_editor,
                 "prompt_caching" => &mut features.prompt_caching,
+                "reasoning_content" => &mut features.reasoning_content,
                 other => {
                     return Err(format!(
-                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, or prompt_caching"
+                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, or reasoning_content"
                     ));
                 }
             };
@@ -428,8 +434,20 @@ impl ModelRegistry {
                 || features.eager_input_streaming
                 || features.anthropic_text_editor)
         {
+            let applicable = if provider.wire == Wire::OpenAiChat {
+                "only the effort and reasoning_content features apply"
+            } else {
+                "only the effort feature applies"
+            };
             return Err(format!(
-                "model '{}': only the effort feature applies to the {} wire",
+                "model '{}': {applicable} to the {} wire",
+                model.alias,
+                provider.wire.name()
+            ));
+        }
+        if features.reasoning_content && provider.wire != Wire::OpenAiChat {
+            return Err(format!(
+                "model '{}': the reasoning_content feature applies only to the openai-chat wire, not {}",
                 model.alias,
                 provider.wire.name()
             ));
@@ -827,7 +845,11 @@ context_window = 1000000
             ),
             (
                 "[providers.x]\nwire = \"openai-chat\"\nbase_url = \"https://a.example\"\napi_key_env = \"K\"\n[[models]]\nalias = \"m\"\nprovider = \"x\"\nid = \"y\"\nfeatures = [\"adaptive_thinking\"]",
-                "only the effort feature applies to the openai-chat wire",
+                "only the effort and reasoning_content features apply to the openai-chat wire",
+            ),
+            (
+                "[providers.x]\nwire = \"anthropic\"\nbase_url = \"https://a.example\"\napi_key_env = \"K\"\n[[models]]\nalias = \"m\"\nprovider = \"x\"\nid = \"y\"\nfeatures = [\"reasoning_content\"]",
+                "applies only to the openai-chat wire, not anthropic",
             ),
             (
                 "[providers.x]\nwire = \"grpc\"\nbase_url = \"https://a.example\"\napi_key_env = \"K\"",
@@ -914,9 +936,8 @@ context_window = 1000000
         for (text, expected) in cases {
             let err = ModelRegistry::from_toml(text).unwrap_err();
             assert!(err.contains(expected), "{text:?}: {err}");
+            assert!(!err.contains("sk-live-123"), "{err}");
         }
-        let err = ModelRegistry::from_toml(cases[4].0).unwrap_err();
-        assert!(!err.contains("sk-live-123"), "{err}");
     }
 
     #[test]
@@ -1007,7 +1028,7 @@ context_window = 1000000
     }
 
     #[test]
-    fn the_commented_gemini_example_parses_once_uncommented() {
+    fn the_commented_examples_parse_once_uncommented() {
         let example = include_str!("../../../models.toml.example");
         let block = |start: &str| {
             let from = example.find(start).unwrap();
@@ -1026,6 +1047,21 @@ context_window = 1000000
         let registry = ModelRegistry::from_toml(&text).unwrap();
         assert_eq!(registry.provider("gemini").unwrap().wire, Wire::Google);
         assert_eq!(registry.find("gemini").unwrap().id, "gemini-4-carbon");
+
+        let text = format!(
+            "{}\n{}",
+            block("# [providers.fireworks]"),
+            block("# [[models]]\n# alias = \"fw-glm\"")
+        );
+        let registry = ModelRegistry::from_toml(&text).unwrap();
+        let provider = registry.provider("fireworks").unwrap();
+        assert_eq!(provider.wire, Wire::OpenAiChat);
+        assert_eq!(
+            provider.session_header.as_ref().map(|name| name.as_str()),
+            Some("x-session-affinity")
+        );
+        let model = registry.find("fw-glm").unwrap();
+        assert!(model.features.effort && model.features.reasoning_content);
     }
 
     #[test]
