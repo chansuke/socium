@@ -16,7 +16,7 @@ const LAYERS: &[&[&str]] = &[
     &["constants", "host", "tool_error"],
     &["conversation", "models"],
     &["state", "providers"],
-    &["plan", "settings", "error"],
+    &["plan", "settings", "error", "images"],
     &["activity", "execution", "workspace"],
     &["transcript", "usage", "access", "activity_log"],
     &["progress"],

@@ -16,6 +16,10 @@ pub(crate) struct AgentMessageRequest<'a> {
     /// `session_header`; never part of the body.
     #[serde(skip)]
     pub session: Option<&'a str>,
+    /// The data of the images in `messages`; each wire puts it where its
+    /// format takes images.
+    #[serde(skip)]
+    pub images: Option<&'a LoadedImages>,
 }
 
 /// Messages as the API takes them: role and content, never Socium's own
@@ -59,7 +63,28 @@ impl<'a> AgentMessageRequest<'a> {
             messages,
             tools,
             session: None,
+            images: None,
         }
+    }
+
+    /// The same request, with the data of the images its messages show.
+    pub fn with_images(self, images: &'a LoadedImages) -> Self {
+        Self {
+            images: Some(images),
+            ..self
+        }
+    }
+
+    /// The images of `content` that can be sent, each with its base64 data.
+    pub fn sendable_images<'c>(
+        &self,
+        content: &'c ToolContent,
+    ) -> impl Iterator<Item = (&'c ImageRef, &'a str)> {
+        let loaded = self.images;
+        content
+            .images()
+            .iter()
+            .filter_map(move |image| Some((image, loaded?.0.get(&image.file)?.as_str())))
     }
 
     /// The same request, sent as part of the conversation `session` names.
@@ -105,10 +130,177 @@ pub(crate) enum ContentBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: ToolContent,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
     },
+}
+
+/// What a tool returned: text, and references to images shown with it.
+/// Without images it is saved as the plain string it was before images
+/// existed. It reads as its text; whoever sends or cuts a result must keep
+/// the images as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedToolContent", into = "SavedToolContent")]
+pub(crate) struct ToolContent {
+    text: String,
+    images: Vec<ImageRef>,
+}
+
+/// An image a tool returned, kept in a file of the session (ADR 26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImageRef {
+    /// Its name in the session's image directory.
+    pub file: String,
+    pub media_type: String,
+    pub width: u32,
+    pub height: u32,
+    /// Size of the file.
+    pub bytes: u64,
+}
+
+impl ImageRef {
+    /// Input tokens the image costs: one for each 28x28 patch, as Anthropic
+    /// counts them
+    /// (https://platform.claude.com/docs/en/build-with-claude/vision).
+    pub(crate) fn tokens(&self) -> u32 {
+        self.width
+            .div_ceil(28)
+            .saturating_mul(self.height.div_ceil(28))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedToolContent {
+    Text(String),
+    Parts(Vec<SavedToolPart>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum SavedToolPart {
+    Text { text: String },
+    Image(ImageRef),
+}
+
+impl From<SavedToolContent> for ToolContent {
+    fn from(saved: SavedToolContent) -> Self {
+        let mut content = Self::default();
+        match saved {
+            SavedToolContent::Text(text) => content.text = text,
+            SavedToolContent::Parts(parts) => {
+                for part in parts {
+                    match part {
+                        SavedToolPart::Text { text } => content.text.push_str(&text),
+                        SavedToolPart::Image(image) => content.images.push(image),
+                    }
+                }
+            }
+        }
+        content
+    }
+}
+
+impl From<ToolContent> for SavedToolContent {
+    fn from(content: ToolContent) -> Self {
+        if content.images.is_empty() {
+            return Self::Text(content.text);
+        }
+        let text = SavedToolPart::Text { text: content.text };
+        Self::Parts(
+            std::iter::once(text)
+                .chain(content.images.into_iter().map(SavedToolPart::Image))
+                .collect(),
+        )
+    }
+}
+
+impl From<String> for ToolContent {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for ToolContent {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl std::ops::Deref for ToolContent {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for ToolContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl PartialEq<str> for ToolContent {
+    fn eq(&self, other: &str) -> bool {
+        self.images.is_empty() && self.text == other
+    }
+}
+
+impl PartialEq<&str> for ToolContent {
+    fn eq(&self, other: &&str) -> bool {
+        *self == **other
+    }
+}
+
+impl ToolContent {
+    pub(crate) fn with_images(text: String, images: Vec<ImageRef>) -> Self {
+        Self { text, images }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn images(&self) -> &[ImageRef] {
+        &self.images
+    }
+
+    pub(crate) fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    /// Cuts the text as [`elide_tool_output`] does.
+    pub(crate) fn elide(&mut self, keep: usize, why: &str) {
+        self.text = elide_tool_output(&self.text, keep, why);
+    }
+
+    /// Replaces `image` with words that say why it is not shown.
+    pub(crate) fn omit_image(&mut self, image: &ImageRef, why: &str) {
+        self.images.retain(|kept| kept != image);
+        self.text.push_str(&format!(
+            "\n[image of {}x{} omitted: {why}]",
+            image.width, image.height
+        ));
+    }
+}
+
+/// The base64 data of a request's images, by file name.
+#[derive(Debug, Default)]
+pub(crate) struct LoadedImages(std::collections::HashMap<String, String>);
+
+impl LoadedImages {
+    pub(crate) fn contains(&self, image: &ImageRef) -> bool {
+        self.0.contains_key(&image.file)
+    }
+
+    pub(crate) fn insert(&mut self, image: &ImageRef, data: String) {
+        self.0.insert(image.file.clone(), data);
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -160,6 +352,18 @@ impl Message {
             content: MessageContent::Blocks(content),
             origin: None,
         }
+    }
+
+    /// The images its tool results hold.
+    pub(crate) fn images(&self) -> impl Iterator<Item = &ImageRef> {
+        let blocks = match &self.content {
+            MessageContent::Blocks(blocks) => blocks.as_slice(),
+            MessageContent::Text(_) => &[],
+        };
+        blocks.iter().flat_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => content.images(),
+            _ => &[],
+        })
     }
 }
 
@@ -270,7 +474,10 @@ pub(crate) fn elide_tool_output(text: &str, keep: usize, why: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentMessageRequest, ContentBlock, Message, MessageContent, strip_thinking};
+    use super::{
+        AgentMessageRequest, ContentBlock, ImageRef, Message, MessageContent, ToolContent,
+        strip_thinking,
+    };
     use crate::agent::default_tools;
     use crate::constants::DEFAULT_SYSTEM_PROMPT;
 
@@ -326,6 +533,46 @@ mod tests {
             }]
         );
         assert_eq!(strip_thinking(&mut messages), 0);
+    }
+
+    #[test]
+    fn a_result_without_images_is_saved_as_the_string_it_always_was() {
+        let saved = serde_json::json!({
+            "type": "tool_result", "tool_use_id": "t", "content": "Path: a.rs",
+        });
+        let block: ContentBlock = serde_json::from_value(saved.clone()).unwrap();
+        assert!(
+            matches!(&block, ContentBlock::ToolResult { content, .. } if *content == "Path: a.rs")
+        );
+        assert_eq!(serde_json::to_value(&block).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_result_with_images_round_trips_their_references() {
+        let image = ImageRef {
+            file: "0a.png".into(),
+            media_type: "image/png".into(),
+            width: 1600,
+            height: 900,
+            bytes: 12,
+        };
+        assert_eq!(image.tokens(), 58 * 33);
+        let content = ToolContent::with_images("a chart".into(), vec![image]);
+
+        let saved = serde_json::to_value(&content).unwrap();
+
+        assert_eq!(
+            saved,
+            serde_json::json!([
+                {"type": "text", "text": "a chart"},
+                {"type": "image", "file": "0a.png", "media_type": "image/png",
+                 "width": 1600, "height": 900, "bytes": 12},
+            ])
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolContent>(saved).unwrap(),
+            content
+        );
     }
 
     #[test]

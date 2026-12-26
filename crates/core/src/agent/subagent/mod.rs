@@ -12,7 +12,8 @@ pub(crate) mod record;
 use crate::activity::{ActivityEvent, ActivityKind, summarize_tool_input};
 use crate::agent::compaction::compact_history;
 use crate::agent::context::{
-    history_input_tokens, prepare_context_messages, resolve_context_budget,
+    history_images_over_limit, history_input_tokens, prepare_context_messages,
+    resolve_context_budget,
 };
 use crate::agent::subagent::record::{SubagentRecord, SubagentStatus};
 use crate::agent::turn::repair_incomplete_tools;
@@ -115,6 +116,7 @@ pub(crate) fn run_subagent<'a>(
                     compaction: (summarizer.provider.as_ref(), &summarizer.config.id),
                     compact_at_tokens: model.config.compact_at_tokens,
                     tools: &model_tools,
+                    vision: model.config.features.vision,
                     ..*ctx
                 }
             }
@@ -310,7 +312,13 @@ async fn run_in_window(
             budget,
             ctx.tools,
         );
-        if compact || history > budget.input_budget_tokens() {
+        let images_full = ctx.vision
+            && history_images_over_limit(
+                &record.messages,
+                &record.summary_state,
+                budget.context_window_tokens,
+            );
+        if compact || images_full || history > budget.input_budget_tokens() {
             compact_record(ctx, record, on_progress).await?;
         }
         let prepared = prepare_context_messages(
@@ -1952,6 +1960,67 @@ mod tests {
         assert_eq!(requests.len(), 2);
         let scaled = estimated_tokens(&requests[1]) * 3;
         assert!(scaled <= 35_000, "{scaled}");
+    }
+
+    #[tokio::test]
+    async fn resuming_a_subagent_with_too_many_image_bytes_summarizes_it_first() {
+        use super::record::{SubagentRecord, SubagentStatus};
+        use crate::conversation::{ImageRef, Message, ToolContent};
+        let workspace = make_temp_dir("subagent_resume_images");
+        let mut saved = SubagentRecord::new("agent-1".into(), "explorer", "d", "test");
+        saved.messages = vec![Message::user_text("Look at the shots".into())];
+        for shot in 0..12 {
+            let id = format!("shot-{shot}");
+            let image = ImageRef {
+                file: format!("{shot}.png"),
+                media_type: "image/png".into(),
+                width: 100,
+                height: 100,
+                bytes: 3_600_000,
+            };
+            saved
+                .messages
+                .push(Message::assistant_blocks(vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "shot".into(),
+                    input: json!({}),
+                }]));
+            saved
+                .messages
+                .push(Message::user_blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: ToolContent::with_images("shot".into(), vec![image]),
+                    is_error: None,
+                }]));
+        }
+        saved
+            .messages
+            .push(Message::assistant_blocks(vec![ContentBlock::Text {
+                text: "Seen.".into(),
+            }]));
+        saved.status = SubagentStatus::Finished;
+        saved.runs = 1;
+        let (mut service, requests) = scripted(
+            workspace.path(),
+            vec![
+                resume("agent-1", "explorer", "How many?"),
+                text("1. User request: look at the shots"),
+                text("Twelve."),
+                text("Done."),
+            ],
+        );
+        saved.save(workspace.path(), service.session_id()).unwrap();
+
+        service.submit("How many?".into()).await.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1]["model"], DEFAULT_COMPACTION_MODEL);
+        assert!(
+            requests[1].to_string().contains("[1 images omitted]"),
+            "{}",
+            requests[1]
+        );
     }
 
     #[tokio::test]

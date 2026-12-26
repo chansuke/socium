@@ -1,7 +1,7 @@
 //! Runs one tool call the model asked for: through the approval gate, the
 //! caller's checkpoint, and then the tool. It sits above `tools` and
 //! `approval` so that neither needs the other's decisions.
-use crate::conversation::ContentBlock;
+use crate::conversation::{ContentBlock, ToolContent};
 use crate::progress::AgentProgress;
 use crate::tool_error::ToolError;
 use serde_json::Value;
@@ -19,6 +19,37 @@ pub(crate) struct ToolCall<'a> {
     pub(crate) edit_origin: Option<&'a crate::tools::edit_history::EditOrigin>,
     /// The MCP servers whose tools the model was offered.
     pub(crate) mcp: Option<&'a std::sync::Arc<crate::mcp::McpRegistry>>,
+    /// Where images a tool returns are kept; `None` for a model that reads
+    /// none.
+    pub(crate) images: Option<&'a crate::images::ImageStore>,
+}
+
+/// Most images of one result that the model is shown.
+const MAX_RESULT_IMAGES: usize = 8;
+
+/// What an MCP tool returned as a tool result: its images are saved in
+/// `store`, and a line of text stands where each one was.
+fn mcp_content(
+    output: crate::mcp::McpOutput,
+    store: Option<&crate::images::ImageStore>,
+) -> ToolContent {
+    let mut images = Vec::new();
+    let text = output.into_text(|source| {
+        let store = store.ok_or("this model does not read images")?;
+        if images.len() == MAX_RESULT_IMAGES {
+            return Err(format!("only {MAX_RESULT_IMAGES} are shown per result"));
+        }
+        let image = store.save(&source?)?;
+        let shown = format!(
+            "[image {}: {}x{}]",
+            images.len() + 1,
+            image.width,
+            image.height
+        );
+        images.push(image);
+        Ok(shown)
+    });
+    ToolContent::with_images(text, images)
 }
 
 pub(crate) fn run_tool_call_checkpointed<F>(
@@ -38,11 +69,12 @@ where
         settings,
         edit_origin,
         mcp,
+        images,
     } = call;
     on_progress(AgentProgress::ToolCallStarted {
         name: name.to_string(),
     });
-    let result = (|| -> Result<String, ToolError> {
+    let result = (|| -> Result<ToolContent, ToolError> {
         if control.is_cancelled() {
             return Err("Cancelled before execution".into());
         }
@@ -130,20 +162,23 @@ where
             return Err("Cancelled before execution; no side effects".into());
         }
         match crate::tools::builtin(name) {
-            Some(tool) => tool.run(
-                &crate::tools::ToolContext {
-                    workspace_root,
-                    control,
-                    settings,
-                    restrictions: restrictions.as_ref(),
-                    edit_origin,
-                },
-                input,
-                on_progress,
-            ),
+            Some(tool) => tool
+                .run(
+                    &crate::tools::ToolContext {
+                        workspace_root,
+                        control,
+                        settings,
+                        restrictions: restrictions.as_ref(),
+                        edit_origin,
+                    },
+                    input,
+                    on_progress,
+                )
+                .map(ToolContent::from),
             None => mcp
                 .and_then(|registry| registry.call(name, input, control))
-                .unwrap_or_else(|| Err(ToolError::UnsupportedTool(name.into()))),
+                .unwrap_or_else(|| Err(ToolError::UnsupportedTool(name.into())))
+                .map(|output| mcp_content(output, images)),
         }
     })();
     let is_error = result.is_err();
@@ -160,7 +195,7 @@ where
         },
         Err(err) => ContentBlock::ToolResult {
             tool_use_id: tool_use_id.to_string(),
-            content: err.to_string(),
+            content: err.to_string().into(),
             is_error: Some(true),
         },
     }
@@ -186,11 +221,12 @@ pub(crate) async fn run_tool_call_on_blocking_thread(
         call.name.to_string(),
         call.input.clone(),
     );
-    let (control, settings, edit_origin, mcp) = (
+    let (control, settings, edit_origin, mcp, images) = (
         call.control.clone(),
         call.settings.clone(),
         call.edit_origin.cloned(),
         call.mcp.cloned(),
+        call.images.cloned(),
     );
     let call = tokio::task::spawn_blocking(move || {
         let stopped = || std::io::Error::other("the turn stopped waiting for this call");
@@ -204,6 +240,7 @@ pub(crate) async fn run_tool_call_on_blocking_thread(
                 settings: &settings,
                 edit_origin: edit_origin.as_ref(),
                 mcp: mcp.as_ref(),
+                images: images.as_ref(),
             },
             &mut |event| {
                 let _ = relay.send(Relayed::Progress(event));

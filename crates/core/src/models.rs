@@ -122,6 +122,8 @@ pub(crate) struct ModelFeatures {
     /// Chat Completions only: the endpoint takes back the
     /// `reasoning_content` it streamed, so the history keeps it.
     pub(crate) reasoning_content: bool,
+    /// The model reads images, so those a tool returns are sent to it.
+    pub(crate) vision: bool,
 }
 
 impl ModelFeatures {
@@ -133,6 +135,7 @@ impl ModelFeatures {
         anthropic_text_editor: true,
         prompt_caching: true,
         reasoning_content: false,
+        vision: true,
     };
 
     fn parse(names: &[String]) -> Result<Self, String> {
@@ -145,9 +148,10 @@ impl ModelFeatures {
                 "anthropic_text_editor" => &mut features.anthropic_text_editor,
                 "prompt_caching" => &mut features.prompt_caching,
                 "reasoning_content" => &mut features.reasoning_content,
+                "vision" => &mut features.vision,
                 other => {
                     return Err(format!(
-                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, or reasoning_content"
+                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, reasoning_content, or vision"
                     ));
                 }
             };
@@ -904,8 +908,8 @@ context_window = 1000000
                 "compact_model 'tiny' is not a registered alias",
             ),
             (
-                "[[models]]\nalias = \"m\"\nprovider = \"anthropic\"\nid = \"x\"\nfeatures = [\"vision\"]",
-                "unknown feature 'vision'",
+                "[[models]]\nalias = \"m\"\nprovider = \"anthropic\"\nid = \"x\"\nfeatures = [\"hearing\"]",
+                "unknown feature 'hearing'",
             ),
             (
                 "[[models]]\nalias = \"m\"\nprovider = \"anthropic\"\nid = \"x\"\ncontext_window = 1000\nmax_output_tokens = 1000",

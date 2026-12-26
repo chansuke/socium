@@ -626,7 +626,7 @@ impl McpServer {
         tool: &str,
         arguments: &Value,
         control: &TaskControl,
-    ) -> Result<String, ToolError> {
+    ) -> Result<McpOutput, ToolError> {
         let arguments = match arguments {
             Value::Null => json!({}),
             object @ Value::Object(_) => object.clone(),
@@ -706,11 +706,12 @@ impl McpServer {
                 self.name
             )));
         }
-        let text = result_text(&result);
+        let output = McpOutput::from_result(&result);
         if result["isError"] == true {
+            let text = output.into_text(|_| Err("the tool failed".into()));
             return Err(ToolError::Message(self.redact(&text)));
         }
-        Ok(text)
+        Ok(output)
     }
 }
 
@@ -1311,36 +1312,72 @@ fn keep_stderr_tail(stderr: impl Read, lines: &Mutex<VecDeque<String>>, secrets:
     keep(&line, cut);
 }
 
-/// The text items of a `tools/call` result, joined; other kinds of content
-/// become a placeholder line, and structured content stands in when there
-/// is no text.
-fn result_text(result: &Value) -> String {
-    let parts = result["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|item| match item["type"].as_str() {
-            Some("text") => item["text"].as_str().unwrap_or_default().to_string(),
-            Some("resource_link") => format!(
-                "[resource link omitted: {}]",
-                item["uri"].as_str().unwrap_or("no URI")
-            ),
-            Some(kind) => format!("[{kind} content omitted]"),
-            None => "[unknown content omitted]".to_string(),
-        })
-        .collect::<Vec<_>>();
-    let has_text = result["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|item| item["type"] == "text");
-    if !has_text && let Some(structured) = result.get("structuredContent") {
-        return structured.to_string();
+/// What a `tools/call` returned, in the server's order.
+#[derive(Debug, PartialEq)]
+pub(crate) struct McpOutput(Vec<McpPart>);
+
+#[derive(Debug, PartialEq)]
+enum McpPart {
+    Text(String),
+    /// An image as base64, as the server sent it.
+    Image(String),
+}
+
+impl McpOutput {
+    /// The text and image items of a `tools/call` result; other kinds of
+    /// content become a placeholder line, and structured content stands in
+    /// when there is no text.
+    fn from_result(result: &Value) -> Self {
+        let items = || result["content"].as_array().into_iter().flatten();
+        let mut parts = items()
+            .map(|item| match item["type"].as_str() {
+                Some("text") => {
+                    McpPart::Text(item["text"].as_str().unwrap_or_default().to_string())
+                }
+                Some("image") => {
+                    McpPart::Image(item["data"].as_str().unwrap_or_default().to_string())
+                }
+                Some("resource_link") => McpPart::Text(format!(
+                    "[resource link omitted: {}]",
+                    item["uri"].as_str().unwrap_or("no URI")
+                )),
+                Some(kind) => McpPart::Text(format!("[{kind} content omitted]")),
+                None => McpPart::Text("[unknown content omitted]".to_string()),
+            })
+            .collect::<Vec<_>>();
+        if !items().any(|item| item["type"] == "text")
+            && let Some(structured) = result.get("structuredContent")
+        {
+            parts.retain(|part| matches!(part, McpPart::Image(_)));
+            parts.insert(0, McpPart::Text(structured.to_string()));
+        }
+        if parts.is_empty() {
+            parts.push(McpPart::Text("The tool returned no content.".to_string()));
+        }
+        Self(parts)
     }
-    if parts.is_empty() {
-        return "The tool returned no content.".to_string();
+
+    /// The parts joined as text. `show` takes each image's bytes and
+    /// returns the line that stands for it, or why it is left out.
+    pub(crate) fn into_text(
+        self,
+        mut show: impl FnMut(Result<Vec<u8>, String>) -> Result<String, String>,
+    ) -> String {
+        use base64::Engine as _;
+        self.0
+            .into_iter()
+            .map(|part| match part {
+                McpPart::Text(text) => text,
+                McpPart::Image(data) => show(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|_| "its data is not base64".to_string()),
+                )
+                .unwrap_or_else(|why| format!("[image content omitted: {why}]")),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    parts.join("\n")
 }
 
 /// Where an exposed tool name leads.
@@ -1580,7 +1617,7 @@ impl McpRegistry {
         name: &str,
         input: &Value,
         control: &TaskControl,
-    ) -> Option<Result<String, ToolError>> {
+    ) -> Option<Result<McpOutput, ToolError>> {
         let route = self.routes.get(name)?;
         Some(self.servers[route.server].call(&route.remote, input, control))
     }
@@ -1647,7 +1684,20 @@ pub(crate) mod tests {
         registry
             .call(name, &input, &TaskControl::default())
             .expect("offered")
+            .map(|output| output.into_text(|image| Ok(format!("[{} image bytes]", image?.len()))))
             .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn structured_content_stands_in_for_text_but_keeps_the_images() {
+        let output = McpOutput::from_result(&json!({
+            "content": [{"type": "image", "data": "!"}, {"type": "audio"}],
+            "structuredContent": {"ok": true},
+        }));
+        assert_eq!(
+            output.into_text(|image| image.map(|_| String::new())),
+            "{\"ok\":true}\n[image content omitted: its data is not base64]"
+        );
     }
 
     #[test]
@@ -1712,7 +1762,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             call(&registry, "mcp__fake__image", Value::Null),
-            Ok("a chart\n[image content omitted]".into())
+            Ok("a chart\n[70 image bytes]".into())
         );
         assert_eq!(
             call(&registry, "mcp__fake__structured", json!({})),
@@ -2534,7 +2584,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 call(&registry, "mcp__fake__image", Value::Null),
-                Ok("a chart\n[image content omitted]".into())
+                Ok("a chart\n[70 image bytes]".into())
             );
             assert_eq!(
                 call(&registry, "mcp__fake__structured", json!({})),

@@ -702,7 +702,7 @@ mod tests {
                     |(tool_use_id, content, is_error)| {
                         ContentBlock::ToolResult {
                             tool_use_id,
-                            content,
+                            content: content.into(),
                             is_error,
                         }
                     }

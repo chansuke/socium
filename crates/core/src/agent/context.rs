@@ -174,6 +174,21 @@ pub(crate) fn history_input_tokens(
     .estimated_input_tokens
 }
 
+/// Whether what an earlier compaction left of the history holds more images
+/// than one request may.
+pub(crate) fn history_images_over_limit(
+    raw_messages: &[Message],
+    summary_state: &ConversationSummaryState,
+    context_window_tokens: u32,
+) -> bool {
+    let covered = summary_state
+        .summary
+        .as_ref()
+        .map_or(0, |summary| summary.covered_messages)
+        .min(raw_messages.len());
+    crate::images::over_request_limit(&raw_messages[covered..], context_window_tokens)
+}
+
 fn prepare_context_with_budget(
     raw_messages: &[Message],
     summary_state: &ConversationSummaryState,
@@ -316,8 +331,7 @@ pub(crate) fn shrink_tool_results(blocks: &mut [ContentBlock], excess: usize) ->
         if keep + MARKER >= length {
             break;
         }
-        *content =
-            crate::conversation::elide_tool_output(content, keep, "to fit the context window");
+        content.elide(keep, "to fit the context window");
         let shortened = content.chars().count();
         if shortened >= length {
             break;
@@ -535,13 +549,26 @@ pub(crate) fn estimate_request_tokens(
     let request = AgentMessageRequest::new(model, max_output_tokens, messages, tools);
     let serialized = serde_json::to_string(&request).unwrap_or_default();
     let chars_per_token = chars_per_token_for_model(model);
-    ((serialized.chars().count() as f32) / chars_per_token).ceil() as u32
+    let text = ((serialized.chars().count() as f32) / chars_per_token).ceil() as u32;
+    messages.iter().fold(text, |sum, message| {
+        sum.saturating_add(image_tokens(message))
+    })
+}
+
+/// What the images of `message` add to its text.
+fn image_tokens(message: &Message) -> u32 {
+    message
+        .images()
+        .map(crate::conversation::ImageRef::tokens)
+        .fold(0, u32::saturating_add)
 }
 
 /// One message's share of a request estimate.
 pub(crate) fn estimate_message_tokens(model: &str, message: &Message) -> u32 {
     let serialized = serde_json::to_string(&message.content).unwrap_or_default();
-    ((serialized.chars().count() as f32) / chars_per_token_for_model(model)).ceil() as u32
+    let text =
+        ((serialized.chars().count() as f32) / chars_per_token_for_model(model)).ceil() as u32;
+    text.saturating_add(image_tokens(message))
 }
 
 fn chars_per_token_for_model(model: &str) -> f32 {
@@ -783,7 +810,7 @@ mod tests {
             }]),
             Message::user_blocks(vec![ContentBlock::ToolResult {
                 tool_use_id: "t".into(),
-                content: "x".repeat(200_000),
+                content: "x".repeat(200_000).into(),
                 is_error: None,
             }]),
         ];
@@ -813,10 +840,38 @@ mod tests {
     }
 
     #[test]
+    fn an_image_counts_by_its_size_and_survives_cutting_the_text() {
+        let image = crate::conversation::ImageRef {
+            file: "a.png".into(),
+            media_type: "image/png".into(),
+            width: 1600,
+            height: 900,
+            bytes: 9,
+        };
+        let result = |images| ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            content: crate::conversation::ToolContent::with_images("y".repeat(50_000), images),
+            is_error: None,
+        };
+        let tokens = |block: &ContentBlock| {
+            super::estimate_message_tokens("claude", &Message::user_blocks(vec![block.clone()]))
+        };
+        let added = tokens(&result(vec![image.clone()])) - tokens(&result(Vec::new()));
+        assert!((1914..2000).contains(&added), "{added}");
+
+        let mut blocks = [result(vec![image.clone()])];
+        assert!(super::shrink_tool_results(&mut blocks, 40_000) > 0);
+        assert!(matches!(
+            &blocks[0],
+            ContentBlock::ToolResult { content, .. } if content.images() == [image]
+        ));
+    }
+
+    #[test]
     fn shrinking_cuts_the_largest_results_and_always_stops() {
         let result = |id: &str, size: usize| ContentBlock::ToolResult {
             tool_use_id: id.into(),
-            content: "y".repeat(size),
+            content: "y".repeat(size).into(),
             is_error: None,
         };
         let mut blocks = vec![result("a", 50_000), result("b", 3_000)];
@@ -932,7 +987,7 @@ mod tests {
             ]),
             Message::user_blocks(vec![ContentBlock::ToolResult {
                 tool_use_id: format!("tool_{turn}"),
-                content: "y".repeat(300),
+                content: "y".repeat(300).into(),
                 is_error: None,
             }]),
         ]
@@ -1061,7 +1116,7 @@ mod tests {
             },
             ContentBlock::ToolResult {
                 tool_use_id: "tool_1".to_string(),
-                content: "error".to_string(),
+                content: "error".into(),
                 is_error: Some(true),
             },
         ])];

@@ -200,7 +200,7 @@ fn request_body(
             .origin
             .as_ref()
             .is_some_and(|origin| origin.provider == provider);
-        if let Some(content) = content_for(message, own, &mut calls) {
+        if let Some(content) = content_for(message, request, own, &mut calls) {
             contents.push(content);
         }
     }
@@ -257,6 +257,7 @@ struct SentCall {
 /// can be sent. `calls` remembers each call so its result can name it.
 fn content_for(
     message: &Message,
+    request: &AgentMessageRequest<'_>,
     own: bool,
     calls: &mut HashMap<String, SentCall>,
 ) -> Option<Value> {
@@ -269,7 +270,7 @@ fn content_for(
         MessageContent::Text(text) => vec![json!({"text": text})],
         MessageContent::Blocks(blocks) => match message.role {
             Role::Assistant => model_parts(blocks, own, calls),
-            Role::User | Role::System => user_parts(blocks, calls),
+            Role::User | Role::System => user_parts(blocks, request, calls),
         },
     };
     (!parts.is_empty()).then(|| json!({"role": role, "parts": parts}))
@@ -341,8 +342,14 @@ fn model_parts(
 }
 
 /// The parts of a user message: tool results first, as Gemini expects all
-/// the responses to a step together, then text.
-fn user_parts(blocks: &[ContentBlock], calls: &HashMap<String, SentCall>) -> Vec<Value> {
+/// the responses to a step together, then text. Images go inside the
+/// response, which Gemini 3 and later take
+/// (https://ai.google.dev/gemini-api/docs/generate-content/function-calling).
+fn user_parts(
+    blocks: &[ContentBlock],
+    request: &AgentMessageRequest<'_>,
+    calls: &HashMap<String, SentCall>,
+) -> Vec<Value> {
     let mut parts = Vec::new();
     for block in blocks {
         if let ContentBlock::ToolResult {
@@ -362,7 +369,16 @@ fn user_parts(blocks: &[ContentBlock], calls: &HashMap<String, SentCall>) -> Vec
                 "name".into(),
                 Value::String(call.map_or_else(|| "unknown".to_string(), |c| c.name.clone())),
             );
-            response.insert("response".into(), json!({ key: content }));
+            response.insert("response".into(), json!({ key: content.as_str() }));
+            let images = request
+                .sendable_images(content)
+                .map(|(image, data)| {
+                    json!({"inlineData": {"mimeType": image.media_type, "data": data}})
+                })
+                .collect::<Vec<_>>();
+            if !images.is_empty() {
+                response.insert("parts".into(), Value::Array(images));
+            }
             if let Some(id) = call.and_then(|call| call.id.as_ref()) {
                 response.insert("id".into(), Value::String(id.clone()));
             }

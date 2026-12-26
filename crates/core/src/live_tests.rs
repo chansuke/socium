@@ -351,7 +351,7 @@ async fn live_repeated_compaction_keeps_the_latest_correction_and_unverified_che
     let result = |id: &str, content: String, is_error: bool| {
         Message::user_blocks(vec![ContentBlock::ToolResult {
             tool_use_id: id.into(),
-            content,
+            content: content.into(),
             is_error: is_error.then_some(true),
         }])
     };

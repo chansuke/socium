@@ -18,7 +18,7 @@ Test code is not checked.
 | 0 | `constants`, `host`, `tool_error` | Fixed values, the process environment and host paths, the tool error type |
 | 1 | `conversation`, `models` | Messages, content blocks, tool definitions and requests; the model registry and prices |
 | 2 | `state`, `providers` | Files under `.socium/`, written atomically and under a lock; the wire formats and streams of each provider |
-| 3 | `plan`, `settings`, `error` | The agent's plan; `config.toml`; the agent error |
+| 3 | `plan`, `settings`, `error`, `images` | The agent's plan; `config.toml`; the agent error; images in tool results, checked, scaled, and kept in a session's files |
 | 4 | `activity`, `execution`, `workspace` | Activity events and signals; the Linux sandbox; resolving paths inside the workspace |
 | 5 | `transcript`, `usage`, `access`, `activity_log` | The transcript after a restart, token use and cost, session grants, withheld files and the quarantine of protected files a command left, the saved activity log |
 | 6 | `progress` | `AgentProgress`, what a running turn reports to the UI |

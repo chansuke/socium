@@ -138,7 +138,7 @@ fn request_body(
 ) -> Result<Value, ProviderError> {
     let mut messages = vec![json!({"role": "system", "content": request.system})];
     for message in request.messages {
-        append_message(&mut messages, message, features.reasoning_content);
+        append_message(&mut messages, message, request, features.reasoning_content);
     }
     let tools = request
         .tools
@@ -174,8 +174,15 @@ fn request_body(
 /// Appends one history message in Chat Completions form. Tool results become
 /// `tool` messages, which must directly follow the assistant's tool calls.
 /// Thinking is dropped, since its signature is meaningless to another
-/// provider, except this wire's own when the model takes it back.
-fn append_message(messages: &mut Vec<Value>, message: &Message, send_reasoning: bool) {
+/// provider, except this wire's own when the model takes it back. A `tool`
+/// message takes only text, so images follow in a user message
+/// (https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/).
+fn append_message(
+    messages: &mut Vec<Value>,
+    message: &Message,
+    request: &AgentMessageRequest<'_>,
+    send_reasoning: bool,
+) {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -232,6 +239,7 @@ fn append_message(messages: &mut Vec<Value>, message: &Message, send_reasoning: 
             messages.push(assistant);
         }
         Role::User | Role::System => {
+            let mut images = Vec::new();
             for block in blocks {
                 if let ContentBlock::ToolResult {
                     tool_use_id,
@@ -239,10 +247,20 @@ fn append_message(messages: &mut Vec<Value>, message: &Message, send_reasoning: 
                     is_error,
                 } = block
                 {
+                    for (index, (image, data)) in request.sendable_images(content).enumerate() {
+                        images.push(json!({
+                            "type": "text",
+                            "text": format!("Image {} of the result of tool call {tool_use_id}:", index + 1),
+                        }));
+                        images.push(json!({
+                            "type": "image_url",
+                            "image_url": {"url": crate::providers::data_url(image, data)},
+                        }));
+                    }
                     let content = if *is_error == Some(true) {
                         format!("Error: {content}")
                     } else {
-                        content.clone()
+                        content.to_string()
                     };
                     messages.push(json!({
                         "role": "tool",
@@ -250,6 +268,9 @@ fn append_message(messages: &mut Vec<Value>, message: &Message, send_reasoning: 
                         "content": content,
                     }));
                 }
+            }
+            if !images.is_empty() {
+                messages.push(json!({"role": "user", "content": images}));
             }
             if !text.is_empty() {
                 messages.push(json!({"role": role, "content": text}));

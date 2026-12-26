@@ -352,6 +352,9 @@ fn render_blocks_for_transcript(blocks: &[ContentBlock], text_limit: usize) -> S
                 let content_preview =
                     truncate_for_transcript(content, COMPACTION_SOURCE_MESSAGE_MAX_CHARACTERS);
                 parts.push(format!("[{marker} {content_preview}]"));
+                if !content.images().is_empty() {
+                    parts.push(format!("[{} images omitted]", content.images().len()));
+                }
             }
             ContentBlock::Text { .. }
             | ContentBlock::Thinking { .. }
@@ -407,7 +410,7 @@ mod tests {
             ]),
             Message::user_blocks(vec![ContentBlock::ToolResult {
                 tool_use_id: "tool_1".to_string(),
-                content: "file not found".to_string(),
+                content: "file not found".into(),
                 is_error: Some(true),
             }]),
         ]
@@ -465,7 +468,7 @@ mod tests {
         }]));
         messages.push(Message::user_blocks(vec![ContentBlock::ToolResult {
             tool_use_id: "tool_1".to_string(),
-            content: "ok".to_string(),
+            content: "ok".into(),
             is_error: None,
         }]));
         messages.push(Message::user_text("after".to_string()));
@@ -520,7 +523,7 @@ mod tests {
         let messages = vec![Message::user_blocks(vec![
             ContentBlock::ToolResult {
                 tool_use_id: "t1".into(),
-                content: "output ".repeat(1_000),
+                content: "output ".repeat(1_000).into(),
                 is_error: None,
             },
             ContentBlock::Text {
@@ -544,7 +547,7 @@ mod tests {
         );
         let messages = vec![Message::user_blocks(vec![ContentBlock::ToolResult {
             tool_use_id: "t1".into(),
-            content: output,
+            content: output.into(),
             is_error: Some(true),
         }])];
 

@@ -8,6 +8,16 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+/// A gradient of this size, encoded as `format`.
+pub(crate) fn encoded_image(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let picture = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut bytes, format).unwrap();
+    bytes.into_inner()
+}
+
 /// Scripted `Provider` for tests: returns pre-recorded responses in order
 /// and records every serialized request it receives.
 pub(crate) struct ScriptedProvider {
