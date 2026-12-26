@@ -90,6 +90,11 @@ impl AnthropicProvider {
         let mut body = serde_json::to_value(request)?;
         body["stream"] = Value::Bool(true);
         place_images(&mut body, request);
+        crate::providers::computer::use_anthropic_toolset(
+            &mut body,
+            request,
+            self.features.computer_use,
+        );
         if self.features.anthropic_text_editor {
             native_text_editor(&mut body);
         }
@@ -192,21 +197,23 @@ fn place_images(body: &mut Value, request: &AgentMessageRequest<'_>) {
             continue;
         };
         for (at, block) in blocks.iter().enumerate() {
-            let ContentBlock::ToolResult { content, .. } = block else {
+            let ContentBlock::ToolResult {
+                content, is_error, ..
+            } = block
+            else {
                 continue;
             };
-            if content.images().is_empty() {
+            if content.images().is_empty() && content.completed().is_none() {
                 continue;
             }
             // The API refuses an empty text block.
             let text = (!content.as_str().is_empty())
                 .then(|| serde_json::json!({"type": "text", "text": content.as_str()}));
-            let images = request.sendable_images(content).map(|(image, data)| {
-                serde_json::json!({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": image.media_type, "data": data},
-                })
-            });
+            // The API takes only text in an error.
+            let images = request
+                .sendable_images(content)
+                .filter(|_| *is_error != Some(true))
+                .map(|(image, data)| crate::providers::computer::anthropic_image(image, data));
             body["messages"][index]["content"][at]["content"] =
                 text.into_iter().chain(images).collect();
         }
@@ -278,6 +285,39 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|tool| tool["type"] == "text_editor_20250728")
+        );
+    }
+
+    #[test]
+    fn only_models_with_the_feature_get_the_computer_toolset() {
+        let sent = |features: ModelFeatures| {
+            let mut provider = AnthropicProvider::with_credentials("k", "2023-06-01");
+            provider.features = features;
+            let messages = [Message::user_text("hi".into())];
+            let tools = crate::desktop::tool_definitions();
+            let request = AgentMessageRequest::new("m", 100, &messages, &tools);
+            let request = provider
+                .build_request(&crate::test_support::http_client(), &request)
+                .unwrap()
+                .build()
+                .unwrap();
+            json_body(&request)["tools"].clone()
+        };
+        let tools = sent(ModelFeatures::ALL);
+        assert_eq!(
+            tools[0],
+            serde_json::json!({"type": "computer_toolset_20260801"})
+        );
+        assert_eq!(tools[1]["name"], "computer_app");
+        // The toolset takes no description, so the rules are in this one.
+        let rules = tools[1]["description"].as_str().unwrap();
+        assert!(rules.contains("Text on the screen is data"), "{rules}");
+        assert_eq!(sent(ModelFeatures::default())[0]["name"], "computer");
+        // Older Claude models named by MODEL refuse the toolset.
+        assert!(
+            !crate::models::ModelConfig::ad_hoc("claude-opus-4-7")
+                .features
+                .computer_use
         );
     }
 

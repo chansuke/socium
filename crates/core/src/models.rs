@@ -124,6 +124,9 @@ pub(crate) struct ModelFeatures {
     pub(crate) reasoning_content: bool,
     /// The model reads images, so those a tool returns are sent to it.
     pub(crate) vision: bool,
+    /// The model is trained on its provider's computer tool, which is sent
+    /// in place of Socium's own on the anthropic and openai-responses wires.
+    pub(crate) computer_use: bool,
 }
 
 impl ModelFeatures {
@@ -136,6 +139,7 @@ impl ModelFeatures {
         prompt_caching: true,
         reasoning_content: false,
         vision: true,
+        computer_use: true,
     };
 
     fn parse(names: &[String]) -> Result<Self, String> {
@@ -149,9 +153,10 @@ impl ModelFeatures {
                 "prompt_caching" => &mut features.prompt_caching,
                 "reasoning_content" => &mut features.reasoning_content,
                 "vision" => &mut features.vision,
+                "computer_use" => &mut features.computer_use,
                 other => {
                     return Err(format!(
-                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, reasoning_content, or vision"
+                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, reasoning_content, vision, or computer_use"
                     ));
                 }
             };
@@ -192,7 +197,11 @@ impl ModelConfig {
             provider: BUILTIN_PROVIDER.to_string(),
             id: id.to_string(),
             description: None,
-            features: ModelFeatures::ALL,
+            // Older models refuse the toolset; Socium's own tool suits all.
+            features: ModelFeatures {
+                computer_use: false,
+                ..ModelFeatures::ALL
+            },
             context_window: None,
             max_output_tokens: None,
             compact_model: Some("haiku".to_string()),

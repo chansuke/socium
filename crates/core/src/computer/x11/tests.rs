@@ -355,7 +355,7 @@ fn input_goes_only_as_far_as_the_access_of_its_receiver() {
         Box::new(|guard| desktop.click(point, Button::Right, 1, None, guard)),
         Box::new(|guard| desktop.click(point, Button::Left, 1, Some(&ctrl), guard)),
         Box::new(|guard| desktop.scroll(point, 0, 1, Some(&ctrl), guard)),
-        Box::new(|guard| desktop.drag(point, at(200, 200), guard)),
+        Box::new(|guard| desktop.drag(&[point, at(200, 200)], None, guard)),
         Box::new(|guard| desktop.type_text("a", guard)),
         Box::new(|guard| desktop.press(&Chord::parse("Return").unwrap(), 1, guard)),
     ];
@@ -408,10 +408,18 @@ fn clicks_and_wheel_steps_arrive_with_their_modifiers() {
     assert_eq!(pressed, [5, 5, 6]);
     assert_eq!(desktop.pointer().unwrap(), at(10, 10));
 
-    desktop.drag(at(20, 20), at(300, 300), &guard).unwrap();
-    let kinds: Vec<_> = app.buttons().iter().map(|b| (b.0, b.1)).collect();
-    assert_eq!(kinds, [('+', 1), ('-', 1)]);
-    assert_eq!(desktop.pointer().unwrap(), at(300, 300));
+    let path = [at(20, 20), at(200, 50), at(300, 300)];
+    let shift = Chord::parse("shift").unwrap();
+    desktop.drag(&path, Some(&shift), &guard).unwrap();
+    let [('+', 1, before), ('-', 1, during)] = app.buttons()[..] else {
+        panic!("one press and one release")
+    };
+    assert_eq!(before, u16::from(ModMask::SHIFT));
+    assert_eq!(during & u16::from(ModMask::SHIFT), before);
+    let after = desktop.connection.query_pointer(desktop.root).unwrap();
+    let after = after.reply().unwrap();
+    assert_eq!((after.root_x, after.root_y), (300, 300));
+    assert_eq!(u16::from(after.mask), 0);
 }
 
 /// The race of ADR 28: another window keeps jumping over the target.
@@ -561,7 +569,12 @@ fn a_stop_releases_what_is_down_and_drops_nothing() {
         u16::from(pointer.unwrap().reply().unwrap().mask)
     };
 
-    let result = desktop.drag(at(20, 20), at(300, 300), &StopAfter(AtomicUsize::new(4)));
+    let ctrl = Chord::parse("ctrl").unwrap();
+    let result = desktop.drag(
+        &[at(20, 20), at(300, 300)],
+        Some(&ctrl),
+        &StopAfter(AtomicUsize::new(4)),
+    );
     assert!(matches!(result, Err(DesktopError::Stopped(why)) if why == "Escape"));
     // The button went up where it went down.
     assert_eq!(desktop.pointer().unwrap(), at(20, 20));

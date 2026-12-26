@@ -307,7 +307,10 @@ fn model_parts(
                 let sent_id = (own && !is_generated_call_id(id)).then(|| id.clone());
                 let mut call = Map::new();
                 call.insert("name".into(), Value::String(name.clone()));
-                call.insert("args".into(), input.clone());
+                call.insert(
+                    "args".into(),
+                    crate::providers::computer::portable_input(name, input),
+                );
                 if let Some(id) = &sent_id {
                     call.insert("id".into(), Value::String(id.clone()));
                 }

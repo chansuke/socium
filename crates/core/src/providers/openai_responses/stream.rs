@@ -2,6 +2,7 @@
 //! same `ProviderEvent`s the other wires produce, so the turn loop and the
 //! Activity pane do not depend on the wire.
 
+use crate::constants::COMPUTER_TOOL_NAME;
 use crate::conversation::{AgentMessageResponse, ContentBlock};
 use crate::providers::error::{ProviderError, describe_error};
 use crate::providers::{BlockKind, ProviderEvent, ProviderResponse, TokenUsage};
@@ -24,6 +25,11 @@ enum ItemKind {
         call_id: String,
         name: String,
         arguments: String,
+    },
+    /// The built-in computer tool. Its actions arrive in the finished item.
+    ComputerCall {
+        call_id: String,
+        input: Value,
     },
 }
 
@@ -143,7 +149,8 @@ impl ResponsesStreamBuilder {
                 // so a response that says it completed is not trusted to run
                 // it.
                 if let Some(name) = self.items.iter().find_map(|state| match &state.kind {
-                    ItemKind::FunctionCall { name, .. } if !state.finished => Some(name),
+                    ItemKind::FunctionCall { name, .. } if !state.finished => Some(name.as_str()),
+                    ItemKind::ComputerCall { .. } if !state.finished => Some(COMPUTER_TOOL_NAME),
                     _ => None,
                 }) {
                     return Err(ProviderError::Stream(format!(
@@ -183,8 +190,8 @@ impl ResponsesStreamBuilder {
     }
 
     /// The state for the output item at `output_index`, started from `item`
-    /// when it is new. Items other than messages, reasoning, and function
-    /// calls have no block.
+    /// when it is new. Items other than messages, reasoning, and function and
+    /// computer calls have no block.
     fn item(
         &mut self,
         output_index: u64,
@@ -223,6 +230,19 @@ impl ResponsesStreamBuilder {
                         arguments: String::new(),
                     },
                     BlockKind::ToolUse { id: call_id, name },
+                )
+            }
+            "computer_call" => {
+                let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
+                (
+                    ItemKind::ComputerCall {
+                        call_id: call_id.clone(),
+                        input: Value::Null,
+                    },
+                    BlockKind::ToolUse {
+                        id: call_id,
+                        name: COMPUTER_TOOL_NAME.into(),
+                    },
                 )
             }
             _ => return None,
@@ -299,13 +319,14 @@ impl ResponsesStreamBuilder {
             ItemKind::Message { .. } => "message",
             ItemKind::Reasoning { .. } => "reasoning",
             ItemKind::FunctionCall { .. } => "function_call",
+            ItemKind::ComputerCall { .. } => "computer_call",
         };
         // Only one end of the item's own type, complete, settles it; a call
         // settled any other way may hold cut arguments.
         let status = item.get("status");
         if state.finished
             || item["type"] != started_as
-            || (started_as == "function_call" && status.is_some_and(|status| status != "completed"))
+            || (started_as.ends_with("_call") && status.is_some_and(|status| status != "completed"))
         {
             return Err(ProviderError::Stream(format!(
                 "Output item {output_index} ({started_as}) ended as {} {}",
@@ -357,6 +378,12 @@ impl ResponsesStreamBuilder {
                     *name = item_name.to_string();
                 }
             }
+            ItemKind::ComputerCall { call_id, input } => {
+                if let Some(id) = item["call_id"].as_str() {
+                    *call_id = id.to_string();
+                }
+                *input = crate::providers::computer::from_openai(item);
+            }
         }
         if !state.finished {
             state.finished = true;
@@ -382,10 +409,12 @@ impl ResponsesStreamBuilder {
             emit(ProviderEvent::BlockFinished { index: state.block });
         }
 
-        let has_tools = self
-            .items
-            .iter()
-            .any(|state| matches!(state.kind, ItemKind::FunctionCall { .. }));
+        let has_tools = self.items.iter().any(|state| {
+            matches!(
+                state.kind,
+                ItemKind::FunctionCall { .. } | ItemKind::ComputerCall { .. }
+            )
+        });
         let stop_reason = match &outcome {
             Outcome::Incomplete(reason) if reason == "max_output_tokens" => "max_tokens",
             Outcome::Incomplete(reason) => reason.as_str(),
@@ -415,6 +444,11 @@ impl ResponsesStreamBuilder {
                 } => blocks.push(ContentBlock::Thinking {
                     thinking: summary,
                     signature: replay,
+                }),
+                ItemKind::ComputerCall { call_id, input } => blocks.push(ContentBlock::ToolUse {
+                    id: call_id,
+                    name: COMPUTER_TOOL_NAME.into(),
+                    input,
                 }),
                 ItemKind::FunctionCall {
                     call_id,
@@ -919,6 +953,30 @@ mod tests {
         events.push(completed());
         let err = run(&events).0.err().unwrap().to_string();
         assert!(err.contains("after it ended"), "{err}");
+    }
+
+    #[test]
+    fn a_computer_call_becomes_a_call_of_the_computer_tool() {
+        let item = |status: &str| {
+            json!({"type": "computer_call", "id": "cu_1", "call_id": "call_1", "status": status,
+                "pending_safety_checks": [], "actions": [{"type": "click", "button": "left", "x": 3, "y": 4}]})
+        };
+        let added = json!({"type": "response.output_item.added", "output_index": 0, "item": item("in_progress")});
+        let done = |status| json!({"type": "response.output_item.done", "output_index": 0, "item": item(status)});
+        let response = run(&[added.clone(), done("completed"), completed()])
+            .0
+            .unwrap();
+        let [ContentBlock::ToolUse { id, name, input }] = &response.message.content[..] else {
+            panic!("one call");
+        };
+        assert_eq!((id.as_str(), name.as_str()), ("call_1", "computer"));
+        assert_eq!(
+            input["actions"],
+            json!([{"action": "left_click", "coordinate": [3, 4]}])
+        );
+        // One that never finished, or was cut, does not run.
+        assert!(run(&[added.clone(), completed()]).0.is_err());
+        assert!(run(&[added, done("incomplete")]).0.is_err());
     }
 
     #[test]

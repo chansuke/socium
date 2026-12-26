@@ -146,6 +146,17 @@ const CLAUDE_FEATURES: &[&str] = &[
     "prompt_caching",
 ];
 
+/// Whether a Claude model takes `computer_toolset_20260801`, which Opus 4.8
+/// and the models from 5 on do and earlier ones refuse
+/// (https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool,
+/// read on 2026-12-26).
+fn takes_computer_toolset(id: &str) -> bool {
+    id.starts_with("claude-opus-4-8")
+        || ["opus", "sonnet", "haiku", "fable", "mythos"]
+            .iter()
+            .any(|family| id.starts_with(&format!("claude-{family}-5")))
+}
+
 /// The parsed catalog. Entries are read one at a time, so one malformed
 /// provider or model skips only itself.
 pub struct Catalog {
@@ -540,7 +551,10 @@ fn write_model(text: &mut String, item: &Mapped, provider: &str) {
         let _ = writeln!(text, "description = {}", string(name));
     }
     let vision = item.model.reads_tool_images(item.key.0).then_some("vision");
-    let features = item.features.iter().copied().chain(vision);
+    let computer = (item.features.contains(&"anthropic_text_editor")
+        && takes_computer_toolset(&model.id))
+    .then_some("computer_use");
+    let features = item.features.iter().copied().chain(vision).chain(computer);
     let list = features.map(string).collect::<Vec<_>>().join(", ");
     if !list.is_empty() {
         let _ = writeln!(text, "features = [{list}]");
@@ -813,6 +827,15 @@ mod tests {
         assert_eq!(opus.id, "claude-opus-5-5");
         assert_eq!(opus.provider, "anthropic");
         assert_eq!(opus.features, ModelFeatures::ALL);
+        for (id, takes) in [
+            ("claude-opus-4-8", true),
+            ("claude-haiku-5-5", true),
+            ("claude-opus-4-7", false),
+            ("claude-sonnet-4-5", false),
+            ("claude-haiku-4-5-20251001", false),
+        ] {
+            assert_eq!(takes_computer_toolset(id), takes, "{id}");
+        }
         assert_eq!(opus.description.as_deref(), Some("Claude Opus 5.5"));
         assert_eq!(
             (opus.context_window, opus.max_output_tokens),

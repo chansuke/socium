@@ -37,6 +37,8 @@ pub const MAX_COMMAND_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024;
 /// Commands whose saved output is kept; older ones are deleted when a new
 /// command starts.
 pub const MAX_KEPT_COMMAND_OUTPUTS: usize = 100;
+/// Desktop control: a list of actions on the screen.
+pub(crate) const COMPUTER_TOOL_NAME: &str = "computer";
 pub const TEXT_EDITOR_TOOL_NAME: &str = "str_replace_based_edit_tool";
 // Keep this aligned with Anthropic text editor tool output limits.
 pub const MAX_TEXT_EDITOR_VIEW_CHARACTERS: usize = 50_000;

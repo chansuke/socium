@@ -202,7 +202,10 @@ where
                 .map(|output| mcp_content(output, images)),
         }
     })();
-    let is_error = result.is_err();
+    // A list of actions that stopped part way is an error with pictures.
+    let is_error = result
+        .as_ref()
+        .map_or(true, |content| content.completed().is_some());
     on_progress(AgentProgress::ToolCallFinished {
         name: name.to_string(),
         is_error,
@@ -212,7 +215,7 @@ where
         Ok(content) => ContentBlock::ToolResult {
             tool_use_id: tool_use_id.to_string(),
             content,
-            is_error: None,
+            is_error: is_error.then_some(true),
         },
         Err(err) => ContentBlock::ToolResult {
             tool_use_id: tool_use_id.to_string(),
