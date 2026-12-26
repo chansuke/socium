@@ -3,7 +3,7 @@
 //! with its result, and failed turns.
 
 use crate::activity::{summarize_tool_input, summarize_tool_result};
-use crate::conversation::{ContentBlock, Message, MessageContent, Role};
+use crate::conversation::{ContentBlock, ImageRef, Message, MessageContent, Role};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,6 +23,24 @@ pub enum TranscriptRole {
 pub struct TranscriptEntry {
     pub role: TranscriptRole,
     pub text: String,
+    /// What a tool returned as pictures, which `AgentService::image_files`
+    /// reads.
+    pub images: Vec<ImageRef>,
+}
+
+impl TranscriptEntry {
+    pub fn new(role: TranscriptRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_images(mut self, images: &[ImageRef]) -> Self {
+        self.images = images.to_vec();
+        self
+    }
 }
 
 /// The tool calls that ran after a human approved them, as the turn
@@ -63,10 +81,7 @@ pub(crate) fn tool_entry(
             true
         }
     };
-    TranscriptEntry {
-        role: TranscriptRole::Tool { failed },
-        text,
-    }
+    TranscriptEntry::new(TranscriptRole::Tool { failed }, text)
 }
 
 /// Diff lines an edit shows in the conversation; the tool result has more.
@@ -114,10 +129,7 @@ pub(crate) fn transcript_entries(messages: &[Message], events: &[Value]) -> Vec<
                     is_error,
                 } = block
                 {
-                    results.insert(
-                        tool_use_id.as_str(),
-                        (content.as_str(), *is_error == Some(true)),
-                    );
+                    results.insert(tool_use_id.as_str(), (content, *is_error == Some(true)));
                 }
             }
         }
@@ -158,10 +170,7 @@ pub(crate) fn transcript_entries(messages: &[Message], events: &[Value]) -> Vec<
                           before: usize| {
         let later = failures.split_off(&before);
         for (_, text) in std::mem::replace(failures, later) {
-            entries.push(TranscriptEntry {
-                role: TranscriptRole::System,
-                text,
-            });
+            entries.push(TranscriptEntry::new(TranscriptRole::System, text));
         }
     };
     for (index, message) in messages.iter().enumerate() {
@@ -177,10 +186,7 @@ pub(crate) fn transcript_entries(messages: &[Message], events: &[Value]) -> Vec<
         let mut text = String::new();
         let push_text = |entries: &mut Vec<TranscriptEntry>, text: &mut String| {
             if !text.trim().is_empty() {
-                entries.push(TranscriptEntry {
-                    role: role.clone(),
-                    text: std::mem::take(text),
-                });
+                entries.push(TranscriptEntry::new(role.clone(), std::mem::take(text)));
             }
             text.clear();
         };
@@ -206,12 +212,16 @@ pub(crate) fn transcript_entries(messages: &[Message], events: &[Value]) -> Vec<
                         }
                         ContentBlock::ToolUse { id, name, input } => {
                             push_text(&mut entries, &mut text);
-                            entries.push(tool_entry(
-                                name,
-                                input,
-                                results.get(id.as_str()).copied(),
-                                approved.contains(id.as_str()),
-                            ));
+                            let result = results.get(id.as_str()).copied();
+                            entries.push(
+                                tool_entry(
+                                    name,
+                                    input,
+                                    result.map(|(content, failed)| (content.as_str(), failed)),
+                                    approved.contains(id.as_str()),
+                                )
+                                .with_images(result.map_or(&[], |(content, _)| content.images())),
+                            );
                         }
                         // Results are shown with their calls; thinking is
                         // in the Activity pane.
@@ -248,10 +258,30 @@ mod tests {
     }
 
     fn entry(role: TranscriptRole, text: &str) -> TranscriptEntry {
-        TranscriptEntry {
-            role,
-            text: text.into(),
-        }
+        TranscriptEntry::new(role, text)
+    }
+
+    #[test]
+    fn a_tool_entry_carries_the_images_of_its_result() {
+        let image = ImageRef {
+            file: "a.png".into(),
+            media_type: "image/png".into(),
+            width: 4,
+            height: 3,
+            bytes: 9,
+        };
+        let messages = [
+            Message::assistant_blocks(vec![tool_use("a", "computer", json!({}))]),
+            Message::user_blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                content: crate::conversation::ToolContent::with_images(
+                    "Screenshot".into(),
+                    vec![image.clone()],
+                ),
+                is_error: None,
+            }]),
+        ];
+        assert_eq!(transcript_entries(&messages, &[])[0].images, [image]);
     }
 
     #[test]

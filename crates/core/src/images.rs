@@ -12,6 +12,12 @@ use std::path::PathBuf;
 /// The directory of a session that holds its images.
 pub(crate) const IMAGES_DIR_NAME: &str = "images";
 
+/// Starts the names of pictures that only the user sees. Others are named
+/// in hexadecimal, so none starts like this.
+const QUESTION_PREFIX: &str = "question";
+/// Longest side of a picture for a phone.
+const SMALL_EDGE: u32 = 1_200;
+
 /// Longest side sent to a model. Larger images are scaled down: every
 /// provider takes this size, also in requests with many images.
 const MAX_EDGE: u32 = 2_000;
@@ -38,6 +44,24 @@ impl ImageStore {
     /// Checks, scales and saves an image a tool returned. The error says
     /// why it cannot be shown, for the model to read.
     pub(crate) fn save(&self, source: &[u8]) -> Result<ImageRef, String> {
+        self.save_as("", source)
+    }
+
+    /// Saves a picture for the user alone, to go with a question. Its name
+    /// is never that of a picture in the history, so [`Self::remove`] cannot
+    /// take one away.
+    pub(crate) fn save_question(&self, source: &[u8]) -> Result<ImageRef, String> {
+        self.save_as(QUESTION_PREFIX, source)
+    }
+
+    /// Removes the picture of a question that was answered.
+    pub(crate) fn remove_question(&self, image: &ImageRef) {
+        if image.file.starts_with(QUESTION_PREFIX) {
+            let _ = std::fs::remove_file(self.dir.join(&image.file));
+        }
+    }
+
+    fn save_as(&self, prefix: &str, source: &[u8]) -> Result<ImageRef, String> {
         let sendable = sendable(source)?;
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &sendable.bytes);
         let name = digest.as_ref()[..16]
@@ -45,7 +69,7 @@ impl ImageStore {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         // Named after its content, so the same image is kept once.
-        let file = format!("{name}.{}", sendable.format.extensions_str()[0]);
+        let file = format!("{prefix}{name}.{}", sendable.format.extensions_str()[0]);
         crate::state::save_state_bytes(&self.dir.join(&file), &sendable.bytes)
             .map_err(|err| format!("it could not be saved: {err}"))?;
         Ok(ImageRef {
@@ -58,17 +82,75 @@ impl ImageStore {
     }
 
     fn read(&self, image: &ImageRef) -> io::Result<Vec<u8>> {
-        // The name comes from a saved file, which someone may have edited.
-        let plain = !image.file.starts_with('.')
-            && image
-                .file
+        self.read_file(&image.file)
+    }
+
+    fn read_file(&self, file: &str) -> io::Result<Vec<u8>> {
+        // The name comes from a saved file, which someone may have edited,
+        // or from a client.
+        let plain = !file.starts_with('.')
+            && file
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.');
         if !plain {
             return Err(io::Error::other("not the name of a saved image"));
         }
-        crate::state::read_state_bytes(&self.dir.join(&image.file), MAX_FILE_BYTES as u64)?
+        crate::state::read_state_bytes(&self.dir.join(file), MAX_FILE_BYTES as u64)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+}
+
+/// A picture as a client shows it.
+pub struct ImageFile {
+    pub media_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl ImageFile {
+    pub fn base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(&self.bytes)
+    }
+}
+
+/// Reads the pictures of one session for its clients.
+#[derive(Clone)]
+pub struct ImageFiles(ImageStore);
+
+impl ImageFiles {
+    pub(crate) fn new(store: ImageStore) -> Self {
+        Self(store)
+    }
+
+    /// The picture called `file`, which an [`ImageRef`] names. A `small` one
+    /// is for a phone, whose connection may be slow.
+    pub fn read(&self, file: &str, small: bool) -> io::Result<ImageFile> {
+        let bytes = self.0.read_file(file)?;
+        let format = image::guess_format(&bytes).map_err(io::Error::other)?;
+        if small {
+            let picture =
+                image::load_from_memory_with_format(&bytes, format).map_err(io::Error::other)?;
+            let picture = if picture.width().max(picture.height()) > SMALL_EDGE {
+                picture.resize(
+                    SMALL_EDGE,
+                    SMALL_EDGE,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                picture
+            };
+            let mut encoded = Cursor::new(Vec::new());
+            DynamicImage::from(picture.into_rgb8())
+                .write_to(&mut encoded, ImageFormat::Jpeg)
+                .map_err(io::Error::other)?;
+            return Ok(ImageFile {
+                media_type: ImageFormat::Jpeg.to_mime_type(),
+                bytes: encoded.into_inner(),
+            });
+        }
+        Ok(ImageFile {
+            media_type: format.to_mime_type(),
+            bytes,
+        })
     }
 }
 
@@ -311,7 +393,39 @@ mod tests {
         for name in ["../secret", "/etc/passwd", "..", ""] {
             saved.file = name.into();
             assert!(store.read(&saved).is_err(), "{name}");
+            assert!(ImageFiles::new(store.clone()).read(name, false).is_err());
         }
+    }
+
+    #[test]
+    fn a_client_reads_a_picture_whole_or_small() {
+        let temp = make_temp_dir("images-client");
+        let store = store(temp.path());
+        let png = encoded_image(1_600, 900, ImageFormat::Png);
+        let saved = store.save(&png).unwrap();
+        let files = ImageFiles::new(store);
+
+        let whole = files.read(&saved.file, false).unwrap();
+        assert_eq!((whole.media_type, whole.bytes), ("image/png", png));
+        let small = files.read(&saved.file, true).unwrap();
+        assert_eq!(small.media_type, "image/jpeg");
+        let small = image::load_from_memory(&small.bytes).unwrap();
+        assert_eq!((small.width(), small.height()), (1_200, 675));
+    }
+
+    #[test]
+    fn removing_a_questions_picture_keeps_the_same_one_in_the_history() {
+        let temp = make_temp_dir("images-question");
+        let store = store(temp.path());
+        let png = encoded_image(4, 4, ImageFormat::Png);
+        let (kept, asked) = (
+            store.save(&png).unwrap(),
+            store.save_question(&png).unwrap(),
+        );
+        store.remove_question(&asked);
+        store.remove_question(&kept);
+        assert!(store.read(&asked).is_err());
+        assert_eq!(store.read(&kept).unwrap(), png);
     }
 
     #[test]

@@ -705,6 +705,47 @@ fn client_bridge_keeps_approval_and_persisted_conversations_in_core() {
 }
 
 #[test]
+fn client_bridge_sends_pictures_of_the_session_also_while_a_turn_waits() {
+    let (port, _) = serve(vec![
+        tool_reply("run_command", json!({"command": ["touch", "created"]})),
+        text_reply("Done."),
+    ]);
+    let fixture = fixture(port);
+    let mut bridge = Bridge::start(&fixture);
+    let initial = bridge.next("session");
+    let images = fixture
+        .workspace
+        .join(".socium/sessions")
+        .join(initial["session"].as_str().unwrap())
+        .join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    // The smallest PNG: its signature is what tells the format.
+    std::fs::write(images.join("0a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(images.join("../secret.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let ask = |bridge: &mut Bridge, file: &str| {
+        bridge.send(json!({"id": file, "action": "image", "file": file}));
+        let picture = bridge.next("image");
+        assert_eq!(picture["id"], file);
+        picture
+    };
+    assert_eq!(ask(&mut bridge, "0a.png")["data"], "iVBORw0KGgo=");
+
+    bridge.send(json!({"id": "turn-1", "action": "prompt", "text": "Create a file."}));
+    let approval = bridge.next("approval");
+    assert_eq!(approval["image"], Value::Null);
+    assert_eq!(ask(&mut bridge, "0a.png")["mediaType"], "image/png");
+    for file in ["gone.png", "../secret.png"] {
+        assert_eq!(ask(&mut bridge, file)["data"], Value::Null, "{file}");
+    }
+    let error = bridge.request(json!({
+        "id": "answer", "action": "approve", "request": approval["request"], "allow": false,
+    }));
+    assert_eq!(error, Value::Null);
+    bridge.next("session");
+    bridge.finish();
+}
+
+#[test]
 fn client_bridge_switches_models_only_between_turns() {
     let (port, bodies) = serve(vec![Reply::Stall]);
     let fixture = fixture_with_models(

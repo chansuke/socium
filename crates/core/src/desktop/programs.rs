@@ -306,7 +306,7 @@ fn focus(
         .into_iter()
         .find(|window| turn.session.catalog.answers_to(&window.app, name))
         .ok_or_else(|| format!("No window belongs to `{name}`. Use list, or open it"))?;
-    turn.require(&window.app, Access::View, on_progress)?;
+    turn.require(state, &window.app, Access::View, on_progress)?;
     front(turn, state, &window)
 }
 
@@ -347,6 +347,8 @@ fn open(
                 "Runs: {}\nThis also allows the application for this session.",
                 entry.command.join(" ")
             )),
+            None,
+            // It has no window to show yet.
             None,
             on_progress,
         )?;
@@ -389,6 +391,7 @@ fn run_built(
         "The model wants to run a program from the workspace on your desktop, outside the sandbox. It may have written this program itself.",
         "The program runs as you: it can read and change all your files, use the network, and see and control other windows. Nothing confines it.",
         Some(&review),
+        None,
         None,
         on_progress,
     )?;

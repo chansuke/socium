@@ -307,6 +307,22 @@ impl Guard for Turn<'_> {
     }
 }
 
+/// Decides what the picture of a question shows. It never takes input.
+struct Revealing<'a> {
+    turn: &'a Turn<'a>,
+    asked: Option<&'a App>,
+}
+
+impl Guard for Revealing<'_> {
+    fn access(&self, app: &App) -> Access {
+        if self.asked == Some(app) && self.turn.refusal(app).is_none() {
+            Access::View
+        } else {
+            self.turn.access(app).min(Access::View)
+        }
+    }
+}
+
 impl Turn<'_> {
     /// Why `app` can never be used, whatever the user answers.
     fn refusal(&self, app: &App) -> Option<String> {
@@ -344,6 +360,7 @@ impl Turn<'_> {
     /// focus to wherever the user answered.
     fn require(
         &self,
+        state: &State,
         app: &App,
         needed: Access,
         on_progress: &mut dyn FnMut(AgentProgress),
@@ -377,10 +394,23 @@ impl Turn<'_> {
             kind.permits(),
             None,
             Some(Grant::App(grant.clone())),
+            self.picture(state, Some(app)),
             on_progress,
         )?;
         self.once.borrow_mut().push(grant);
         Ok(true)
+    }
+
+    /// The screen for a user who answers from another device. It also shows
+    /// `asked`, the application the question is about, which the model may
+    /// not see yet. Without it, the question still says what it is about.
+    fn picture(&self, state: &State, asked: Option<&App>) -> Option<ImageRef> {
+        if !self.call.control.wants_approval_images() {
+            return None;
+        }
+        let guard = Revealing { turn: self, asked };
+        let png = actions::screenshot(state, &guard).ok()?;
+        self.call.images.save_question(&png).ok()
     }
 
     /// Asks the user. Meanwhile nothing is sent to the desktop, and their
@@ -391,6 +421,7 @@ impl Turn<'_> {
         permissions: &str,
         review: Option<&str>,
         grant: Option<Grant>,
+        picture: Option<ImageRef>,
         on_progress: &mut dyn FnMut(AgentProgress),
     ) -> Result<(), ToolError> {
         let interrupts = &self.session.interrupts;
@@ -411,7 +442,15 @@ impl Turn<'_> {
         let approved = self
             .call
             .control
-            .approve(tool, &request, grant, on_progress);
+            .approve(tool, &request, grant, &mut |mut event| {
+                if let AgentProgress::ApprovalRequested { image, .. } = &mut event {
+                    image.clone_from(&picture);
+                }
+                on_progress(event);
+            });
+        if let Some(picture) = &picture {
+            self.call.images.remove_question(picture);
+        }
         // The key that answered is still on its way up.
         interrupts.pause(ANSWER_KEY_RISES);
         interrupts.touch().last = None;
@@ -465,10 +504,11 @@ impl Turn<'_> {
     /// copied: it would show the model that application's data.
     fn require_paste(
         &self,
-        desktop: &Desktop,
+        state: &State,
         selection: Selection,
         on_progress: &mut dyn FnMut(AgentProgress),
     ) -> Result<bool, ToolError> {
+        let desktop = &state.desktop;
         let source = match desktop.selection_owner(selection).map_err(message)? {
             SelectionOwner::Nobody => return Ok(false),
             SelectionOwner::App(app) => {
@@ -491,6 +531,7 @@ impl Turn<'_> {
             "What is pasted can be read by the model and is sent to its provider.",
             None,
             None,
+            self.picture(state, None),
             on_progress,
         )?;
         Ok(true)

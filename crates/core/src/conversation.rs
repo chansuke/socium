@@ -151,7 +151,7 @@ pub(crate) struct ToolContent {
 
 /// An image a tool returned, kept in a file of the session (ADR 26).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ImageRef {
+pub struct ImageRef {
     /// Its name in the session's image directory.
     pub file: String,
     pub media_type: String,

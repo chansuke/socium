@@ -40,6 +40,8 @@ impl App {
                 input,
                 requested_by,
                 session_option,
+                // The user is at the screen it would show.
+                image: _,
             } => {
                 self.pop_thinking_message();
                 let (summary, details) = match requested_by {
@@ -203,6 +205,7 @@ mod tests {
             input: "Arguments: ...".into(),
             requested_by: Some("worker subagent \"Fix the test\"".into()),
             session_option: None,
+            image: None,
         });
 
         let prompt = app.approval.as_ref().unwrap();

@@ -19,6 +19,9 @@ pub enum AgentProgress {
         requested_by: Option<String>,
         /// The "allow for this session" choice to offer, when there is one.
         session_option: Option<String>,
+        /// What the question is about, for a user away from the screen. The
+        /// model never gets it, and it is gone once the user answered.
+        image: Option<crate::conversation::ImageRef>,
     },
     ApprovalRequired {
         tool: String,

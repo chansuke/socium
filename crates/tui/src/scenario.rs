@@ -132,6 +132,7 @@ fn fixture(name: &str) -> App {
                     .into(),
                 requested_by: None,
                 session_option: Some("the application `Gedit`".into()),
+                image: None,
             });
             app
         }

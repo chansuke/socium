@@ -110,18 +110,12 @@ mod tests {
     #[test]
     fn a_transcript_shows_who_said_what_and_cuts_long_entries() {
         let entries = [
-            TranscriptEntry {
-                role: TranscriptRole::User,
-                text: "Where is hello?".into(),
-            },
-            TranscriptEntry {
-                role: TranscriptRole::Tool { failed: true },
-                text: "read_file hello.rs\nNo such file".into(),
-            },
-            TranscriptEntry {
-                role: TranscriptRole::Assistant,
-                text: "x".repeat(MAX_ENTRY_CHARS + 3),
-            },
+            TranscriptEntry::new(TranscriptRole::User, "Where is hello?"),
+            TranscriptEntry::new(
+                TranscriptRole::Tool { failed: true },
+                "read_file hello.rs\nNo such file",
+            ),
+            TranscriptEntry::new(TranscriptRole::Assistant, "x".repeat(MAX_ENTRY_CHARS + 3)),
         ];
 
         let text = transcript_text(&summary("toolu_a", 1, 0), &entries);

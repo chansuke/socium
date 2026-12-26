@@ -632,7 +632,8 @@ where
                                 input,
                                 Some((content, *is_error == Some(true))),
                                 false,
-                            ),
+                            )
+                            .with_images(content.images()),
                         ));
                     }
                 }
@@ -834,7 +835,8 @@ where
                         &input,
                         Some((content, failed)),
                         approved,
-                    ),
+                    )
+                    .with_images(content.images()),
                 ));
                 emit(
                     on_progress,

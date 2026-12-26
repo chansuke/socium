@@ -5,8 +5,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use socium_core::plan::PlanView;
 use socium_core::{
-    ActivityKind, AgentError, AgentProgress, AgentService, ApprovalAnswer, SessionStart,
-    TranscriptEntry, TranscriptRole,
+    ActivityKind, AgentError, AgentProgress, AgentService, ApprovalAnswer, ImageFiles, ImageRef,
+    SessionStart, TranscriptEntry, TranscriptRole,
 };
 use std::io::{self, BufRead, Write};
 use tokio::sync::mpsc;
@@ -37,6 +37,12 @@ enum Command {
     },
     SetModel {
         model: String,
+    },
+    /// A picture that a message or an approval names; answered at any time.
+    Image {
+        file: String,
+        #[serde(default)]
+        small: bool,
     },
 }
 
@@ -73,6 +79,7 @@ pub(crate) async fn run(computer: bool) -> color_eyre::Result<()> {
         eprintln!("{}", agent.set_computer(true)?);
     }
     agent.task_control().enable_interactive_approval();
+    agent.task_control().enable_approval_images();
     let (send, mut receive) = mpsc::channel(16);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -98,6 +105,7 @@ pub(crate) async fn run(computer: bool) -> color_eyre::Result<()> {
                 respond(&id, Ok(()));
                 agent = run_turn(agent, text, &mut receive).await?;
             }
+            Command::Image { file, small } => send_image(agent.image_files(), id, file, small),
             command => {
                 let result = match command {
                     Command::New => agent.clear().map_err(AgentError::from),
@@ -127,6 +135,7 @@ async fn run_turn(
 ) -> color_eyre::Result<AgentService> {
     let control = agent.task_control();
     control.reset_cancellation();
+    let images = agent.image_files();
     let mut task = tokio::spawn(async move {
         let mut publisher = ProgressPublisher::default();
         let result = agent
@@ -143,6 +152,10 @@ async fn run_turn(
                     break task.await?;
                 };
                 let result = match command {
+                    Command::Image { file, small } => {
+                        send_image(images.clone(), id, file, small);
+                        continue;
+                    }
                     Command::Cancel => {
                         control.cancel();
                         Ok(())
@@ -173,6 +186,26 @@ async fn run_turn(
     emit(json!({"type": "outcome", "notices": turn_notices(warnings, outcome)}));
     publish_session(&mut agent)?;
     Ok(agent)
+}
+
+/// Reads a picture and sends it, without holding up the turn.
+fn send_image(images: ImageFiles, id: String, file: String, small: bool) {
+    tokio::task::spawn_blocking(move || {
+        emit(match images.read(&file, small) {
+            Ok(image) => json!({
+                "type": "image",
+                "id": id,
+                "mediaType": image.media_type,
+                "data": image.base64(),
+            }),
+            // The path it would name is the host's own business.
+            Err(_) => json!({"type": "image", "id": id, "mediaType": null, "data": null}),
+        });
+    });
+}
+
+fn image(image: &ImageRef) -> Value {
+    json!({"file": image.file, "width": image.width, "height": image.height})
 }
 
 fn publish_session(agent: &mut AgentService) -> io::Result<()> {
@@ -226,7 +259,11 @@ fn entry(entry: TranscriptEntry) -> Value {
         TranscriptRole::Tool { failed: false } => "tool",
         TranscriptRole::Tool { failed: true } => "tool_error",
     };
-    json!({"role": role, "text": entry.text})
+    let mut message = json!({"role": role, "text": entry.text});
+    if !entry.images.is_empty() {
+        message["images"] = entry.images.iter().map(image).collect();
+    }
+    message
 }
 
 /// The plan without per-task history, which clients do not show.
@@ -288,6 +325,7 @@ impl ProgressPublisher {
                 input,
                 requested_by,
                 session_option,
+                image: picture,
             } => {
                 self.activity("approval", Some(&tool));
                 json!({
@@ -298,6 +336,7 @@ impl ProgressPublisher {
                     "input": input,
                     "requestedBy": requested_by,
                     "sessionOption": session_option,
+                    "image": picture.as_ref().map(image),
                 })
             }
             AgentProgress::ApprovalResolved { request_id, .. } => {
@@ -396,6 +435,26 @@ mod tests {
                 vec!["Turn stopped.".into()]
             ),
             [text, "saved token", "Turn stopped."]
+        );
+    }
+
+    #[test]
+    fn a_message_names_its_images_and_holds_none_of_their_data() {
+        let mut tool = TranscriptEntry::new(TranscriptRole::Tool { failed: false }, "computer");
+        assert_eq!(
+            entry(tool.clone()),
+            json!({"role": "tool", "text": "computer"})
+        );
+        tool.images.push(ImageRef {
+            file: "a.png".into(),
+            media_type: "image/png".into(),
+            width: 4,
+            height: 3,
+            bytes: 9,
+        });
+        assert_eq!(
+            entry(tool)["images"],
+            json!([{"file": "a.png", "width": 4, "height": 3}])
         );
     }
 
