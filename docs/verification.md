@@ -46,11 +46,13 @@ when its code is gone or a test now catches the mistake on its own.
 ### Tests pass in the Nix build sandbox
 
 - Paths: `flake.nix`, `crates/tui/tests/*`, `*.example`
-- Added lines: `include_str!|include_bytes!|Command::new\("git"\)`
+- Added lines: `include_str!|include_bytes!|Command::new\("git"\)|(canonicalize|metadata|open|read|read_to_string)\("/`
 - Check: Run `nix build .#default`. Its check phase has no network, no home
-  directory, and only the files in the flake's source set, so a test that
-  reads a file outside `crates/`, starts Git or the binary, or needs CA
-  certificates can pass under `cargo test` and still fail there.
+  directory, no `/usr`, and only the files in the flake's source set, so a
+  test that reads a file outside `crates/`, starts Git or the binary, or needs
+  CA certificates can pass under `cargo test` and still fail there. With
+  `sandbox-fallback = true`, Nix builds outside the sandbox where it cannot
+  start one. A local build then misses these failures, and only CI shows them.
 - Incidents: `0ec5d4d`, `ff82169`, `9e18704`.
 
 ### Terminal text is measured in cells
