@@ -46,7 +46,10 @@ What Socium protects, from whom, and what it leaves to you. The
   its endpoints use https (plain http only on loopback), and follows no
   redirect from it.
 - **What MCP tools return.** A server's output goes to the model as it is and
-  can carry planted instructions, like a file or command output.
+  can carry planted instructions, like a file or command output. So can the
+  text in an image it returns, which a model with the `vision` feature reads.
+  Socium decodes each image in its own process, with limits on its size and
+  memory, before keeping it under `.socium/`.
 
 ## What is protected, and how
 
