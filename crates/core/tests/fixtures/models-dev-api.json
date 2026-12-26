@@ -533,6 +533,71 @@
    }
   }
  },
+ "fireworks-ai": {
+  "id": "fireworks-ai",
+  "env": [
+   "FIREWORKS_API_KEY"
+  ],
+  "npm": "@ai-sdk/openai-compatible",
+  "api": "https://api.fireworks.ai/inference/v1/",
+  "name": "Fireworks AI",
+  "doc": "https://fireworks.ai/docs/",
+  "models": {
+   "accounts/fireworks/models/glm-5p3": {
+    "id": "accounts/fireworks/models/glm-5p3",
+    "name": "GLM 5.3",
+    "reasoning": true,
+    "tool_call": true,
+    "interleaved": {
+     "field": "reasoning_content"
+    },
+    "modalities": {
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 1048573,
+     "output": 262144
+    },
+    "cost": {
+     "input": 1.4,
+     "output": 4.4,
+     "cache_read": 0.26
+    }
+   },
+   "accounts/fireworks/routers/kimi-k3-fast": {
+    "id": "accounts/fireworks/routers/kimi-k3-fast",
+    "name": "Kimi K3 Fast",
+    "reasoning": true,
+    "tool_call": true,
+    "interleaved": {
+     "field": "reasoning_content"
+    },
+    "modalities": {
+     "input": [
+      "text",
+      "image"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 1048576,
+     "output": 1048576
+    },
+    "cost": {
+     "input": 4.5,
+     "output": 22.5,
+     "cache_read": 0.45
+    }
+   }
+  }
+ },
  "groq": {
   "id": "groq",
   "env": [
