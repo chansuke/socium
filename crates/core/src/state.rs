@@ -35,6 +35,17 @@ pub fn scratch_dir(root: &Path) -> io::Result<PathBuf> {
         .to_path_buf())
 }
 
+/// `.socium/memory`, where the model keeps notes for later sessions. File
+/// tools may read it, and change it after the user approves; commands never
+/// see it. Created private, like any state directory.
+pub(crate) fn memory_dir(root: &Path) -> io::Result<PathBuf> {
+    let index = workspace_state_path(root, "memory/MEMORY.md")?;
+    Ok(index
+        .parent()
+        .expect("a state path has a parent")
+        .to_path_buf())
+}
+
 pub(crate) fn check_state_file(metadata: &fs::Metadata) -> io::Result<()> {
     if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES {
         return Err(Error::other(

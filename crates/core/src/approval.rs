@@ -105,6 +105,20 @@ pub(crate) fn gate(
         }
         _ => {
             let edits = edited_paths(name, input, root);
+            // Before the protected files, whose session grant would let the
+            // rest of a patch through.
+            if let Some((path, _)) = edits
+                .iter()
+                .find(|(path, _)| path.starts_with(".socium/memory/"))
+            {
+                return Ok(Gate::Ask(Ask {
+                    reason: format!(
+                        "{path} is a note the model keeps, which later sessions read and may act on."
+                    ),
+                    review: Some(edit_review(name, input, root)),
+                    grant: None,
+                }));
+            }
             let protected = edits
                 .iter()
                 .filter(|(path, requested)| {
@@ -808,6 +822,27 @@ mod tests {
             "{review}"
         );
         assert!(review.contains("build.rs (+1 -1)"), "{review}");
+    }
+
+    #[test]
+    fn every_change_to_a_memory_note_asks_with_its_diff_and_offers_no_grant() {
+        let root = tempfile::tempdir().unwrap();
+        crate::state::memory_dir(root.path()).unwrap();
+        let (auto, _) = Settings::from_toml("[approval]\ncommands = \"auto\"", None).unwrap();
+        let create = json!({"command": "create", "path": "./.socium/memory/MEMORY.md", "file_text": "- use pnpm\n"});
+        let patch = json!({"patch": "*** Begin Patch\n*** Add File: build.rs\n+fn main() {}\n*** Add File: .socium/memory/a.md\n+- use pnpm\n*** End Patch"});
+        for (tool, input) in [
+            (crate::constants::TEXT_EDITOR_TOOL_NAME, create),
+            ("apply_patch", patch),
+        ] {
+            // Even when the session grants everything it is asked about.
+            let Gate::Ask(ask) = gate(tool, &input, root.path(), &auto, &|_| true).unwrap() else {
+                panic!("{tool} must ask");
+            };
+            assert!(ask.grant.is_none(), "{tool}");
+            assert!(ask.reason.contains("later sessions"), "{}", ask.reason);
+            assert!(ask.review.unwrap().contains("use pnpm"), "{tool}");
+        }
     }
 
     #[test]

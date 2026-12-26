@@ -73,6 +73,12 @@ profile = "full"
 # Off unless set to true.
 enabled = false
 
+[memory]
+# The model keeps notes for later sessions in .socium/memory of the workspace
+# and each session starts with their index, MEMORY.md. Every change to a note
+# asks. Off unless set to true.
+enabled = false
+
 # MCP servers whose tools the model may call. A table has either `command`,
 # a local server started over stdio when Socium starts, or `url`, a remote
 # server reached over Streamable HTTP. A local server runs on the host,

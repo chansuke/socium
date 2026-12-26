@@ -67,6 +67,7 @@ pub(crate) fn resolve_workspace_path(
     // credentials and Socium's state holds whole past sessions.
     if in_state_dir(&workspace_canonical, &canonical)
         && !in_scratch_dir(&workspace_canonical, &canonical)
+        && !in_memory_dir(&workspace_canonical, &canonical)
         && !in_outputs_dir(&workspace_canonical, &canonical)
     {
         return Err(format!(
@@ -142,7 +143,7 @@ pub(crate) fn resolve_workspace_mutation_path(
     let resolved = resolve_workspace_path_for_create(root, requested)?;
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let relative = resolved.strip_prefix(&root).map_err(|e| e.to_string())?;
-    if in_scratch_dir(&root, &resolved) {
+    if in_scratch_dir(&root, &resolved) || in_memory_dir(&root, &resolved) {
         return Ok(resolved);
     }
     if matches!(relative.components().next(), Some(Component::Normal(name)) if name == ".git" || name == ".socium")
@@ -175,12 +176,22 @@ fn in_outputs_dir(root: &Path, resolved: &Path) -> bool {
 /// Inside `.socium/scratch`, reached without symlinks. `resolved` is
 /// canonical, so a link that leads back out of it is not inside.
 fn in_scratch_dir(root: &Path, resolved: &Path) -> bool {
+    in_open_state_dir(root, resolved, "scratch")
+}
+
+/// Inside `.socium/memory`, the same way. It exists only once the user
+/// turned memory on; `approval` asks before every change to it.
+fn in_memory_dir(root: &Path, resolved: &Path) -> bool {
+    in_open_state_dir(root, resolved, "memory")
+}
+
+fn in_open_state_dir(root: &Path, resolved: &Path, name: &str) -> bool {
     let state = root.join(".socium");
-    let scratch = state.join("scratch");
+    let open = state.join(name);
     let real_dir = |path: &Path| {
         fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
     };
-    resolved.starts_with(&scratch) && resolved != scratch && real_dir(&state) && real_dir(&scratch)
+    resolved.starts_with(&open) && resolved != open && real_dir(&state) && real_dir(&open)
 }
 
 #[cfg(test)]
@@ -404,6 +415,34 @@ mod tests {
         // Saved command output and the scratch directory are the model's.
         for path in [".socium/outputs/1-2-0.stdout", ".socium/scratch/probe.py"] {
             assert!(resolve_workspace_path(root, path).is_ok(), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_notes_open_to_file_tools_only_once_their_directory_exists() {
+        let workspace = make_temp_dir("memory");
+        let root = workspace.path();
+        crate::state::workspace_state_path(root, "conversation.json").unwrap();
+        fs::write(root.join(".socium/conversation.json"), "private").unwrap();
+        let note = ".socium/memory/MEMORY.md";
+        assert!(resolve_workspace_mutation_path(root, note).is_err());
+
+        let memory = crate::state::memory_dir(root).unwrap();
+        assert!(resolve_workspace_mutation_path(root, note).is_ok());
+        fs::write(memory.join("MEMORY.md"), "- a").unwrap();
+        assert!(resolve_workspace_path(root, note).is_ok());
+        std::os::unix::fs::symlink("../conversation.json", memory.join("link.md")).unwrap();
+        for path in [
+            ".socium/memory",
+            ".socium/memory/../conversation.json",
+            ".socium/memory/link.md",
+        ] {
+            assert!(
+                resolve_workspace_mutation_path(root, path).is_err(),
+                "{path}"
+            );
+            assert!(resolve_workspace_path(root, path).is_err(), "{path}");
         }
     }
 
