@@ -6,6 +6,7 @@ pub(crate) enum SlashAction {
     Commands,
     Clear,
     Compact,
+    Computer,
     Model,
     Resume,
     Rename,
@@ -85,6 +86,12 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Show each configured MCP server: where it runs, its state, and its tools",
         action: SlashAction::Mcp,
         takes_argument: false,
+    },
+    SlashCommand {
+        name: "computer",
+        description: "Let the model use applications on your desktop, asking for each; /computer off ends it",
+        action: SlashAction::Computer,
+        takes_argument: true,
     },
     SlashCommand {
         name: "undo",
@@ -194,12 +201,12 @@ mod tests {
 
     #[test]
     fn prefix_narrows_candidates() {
-        assert_eq!(names("/c"), ["commands", "clear", "compact"]);
+        assert_eq!(names("/c"), ["commands", "clear", "compact", "computer"]);
         assert_eq!(names("/m"), ["model", "mcp"]);
         assert_eq!(names("/mc"), ["mcp"]);
         assert_eq!(names("/re"), ["resume", "rename", "rewind"]);
         assert_eq!(names("/rew"), ["rewind"]);
-        assert_eq!(names("/co"), ["commands", "compact"]);
+        assert_eq!(names("/co"), ["commands", "compact", "computer"]);
         assert_eq!(names("/cl"), ["clear"]);
         assert!(names("/zzz").is_empty());
     }

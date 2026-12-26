@@ -5,6 +5,14 @@ type = "/"
 expect = ["commands · ↑↓ select", "› /help", "/commands", "/model"]
 
 [[step]]
+type = "compu"
+expect = ["› /computer", "asking for each"]
+
+[[step]]
+keys = ["Backspace", "Backspace", "Backspace", "Backspace", "Backspace"]
+expect = ["› /help"]
+
+[[step]]
 type = "mo"
 expect = ["› /model", "› /mo"]
 absent = ["Show commands, key bindings"]

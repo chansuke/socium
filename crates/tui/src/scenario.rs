@@ -117,9 +117,27 @@ fn fixture(name: &str) -> App {
             }
             app
         }
+        "desktop approval" => {
+            let mut app = App::for_test();
+            app.push_message(
+                crate::transcript::Speaker::User,
+                "add a title in the editor",
+            );
+            app.apply_progress(AgentProgress::ApprovalRequested {
+                request_id: 1,
+                tool: "computer".into(),
+                summary: "left_click, type \"Title\"".into(),
+                input: "Why: The model wants to use `Gedit` on your desktop (/usr/bin/gedit).\n\
+                        Permissions: Outside the sandbox, on your desktop. The model sees and fully operates it."
+                    .into(),
+                requested_by: None,
+                session_option: Some("the application `Gedit`".into()),
+            });
+            app
+        }
         other => {
             panic!(
-                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\" or \"compacted\""
+                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\", \"compacted\" or \"desktop approval\""
             )
         }
     }

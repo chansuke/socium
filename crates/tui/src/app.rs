@@ -730,6 +730,25 @@ impl App {
                 self.push_message(Speaker::System, crate::mcp_status::servers_text(&servers));
                 self.status = Some("MCP servers".to_string());
             }
+            SlashAction::Computer => {
+                let agent = self.agent_mut()?;
+                let message = match argument.as_deref() {
+                    None | Some("on") => agent.set_computer(true),
+                    Some("off") => agent.set_computer(false),
+                    Some(other) => Ok(format!(
+                        "/computer takes on or off, not '{other}'. Desktop control is {}",
+                        if agent.computer_enabled() {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )),
+                }
+                .unwrap_or_else(|err| format!("Desktop control stays as it was: {err}"));
+                self.push_message(Speaker::System, message);
+                self.status = Some("Desktop control".to_string());
+                self.refresh_context_metrics();
+            }
             SlashAction::Undo => {
                 let message = match self.agent_mut()?.undo(argument.as_deref()) {
                     Ok(paths) => format!("Undid the last edit of {}", paths.join(", ")),
@@ -1075,7 +1094,7 @@ mod tests {
         );
 
         type_text(&mut app, "co");
-        assert_eq!(suggestion_names(&app), ["commands", "compact"]);
+        assert_eq!(suggestion_names(&app), ["commands", "compact", "computer"]);
 
         app.delete_char();
         app.delete_char();
@@ -1086,7 +1105,7 @@ mod tests {
     #[test]
     fn arrows_wrap_and_tab_completes_the_selected_command() {
         let mut app = App::for_test();
-        type_text(&mut app, "/co");
+        type_text(&mut app, "/comp");
 
         assert!(app.handle_slash_popup_key(KeyCode::Down, KeyModifiers::NONE));
         assert!(app.handle_slash_popup_key(KeyCode::Down, KeyModifiers::NONE));
@@ -1095,8 +1114,8 @@ mod tests {
         assert_eq!(app.slash_selection, 1);
 
         assert!(app.handle_slash_popup_key(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.input, "/compact");
-        assert_eq!(app.character_index, "/compact".len());
+        assert_eq!(app.input, "/computer");
+        assert_eq!(app.character_index, "/computer".len());
     }
 
     #[test]
