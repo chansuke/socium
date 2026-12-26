@@ -16,8 +16,15 @@ use serde_json::{Value, json};
 use std::io::{Error, ErrorKind};
 use stream::ChatStreamBuilder;
 
+/// The signature of a thinking block that holds plain `reasoning_content`.
+/// This wire signs nothing; the marker keeps the block apart from other
+/// wires' thinking and from thinking cut before its signature.
+const REASONING_CONTENT_SIGNATURE: &str = "reasoning_content";
+
 pub(crate) struct OpenAiChatProvider {
     name: String,
+    /// The model this provider was built for.
+    model: String,
     completions_url: String,
     /// `None` for a local endpoint that takes no key.
     api_key: Option<String>,
@@ -42,6 +49,7 @@ impl OpenAiChatProvider {
         options.warn_unsupported(&model.alias, model.features);
         Ok(Self {
             name: provider.name.clone(),
+            model: model.id.clone(),
             completions_url: format!("{}/chat/completions", provider.base_url),
             api_key,
             session_header: provider.session_header.clone(),
@@ -87,9 +95,12 @@ impl Provider for OpenAiChatProvider {
         self.options.warnings.clone()
     }
 
-    /// Chat Completions has no field for thinking; nothing is sent back.
-    fn reads_thinking_from(&self, _: Option<&crate::conversation::Origin>) -> bool {
-        false
+    /// Chat Completions itself has no field for thinking. An endpoint with
+    /// the `reasoning_content` feature takes back what the same model wrote.
+    fn reads_thinking_from(&self, origin: Option<&crate::conversation::Origin>) -> bool {
+        self.features.reasoning_content
+            && origin
+                .is_some_and(|origin| origin.provider == self.name && origin.model == self.model)
     }
 
     async fn send_message(
@@ -107,7 +118,7 @@ impl Provider for OpenAiChatProvider {
             return Err(api_error(&self.name, response).await);
         }
 
-        let mut builder = ChatStreamBuilder::default();
+        let mut builder = ChatStreamBuilder::new(self.features.reasoning_content);
         let mut forward = |event: ProviderEvent| on_delta(event);
         read_events(response, |data| {
             forward(ProviderEvent::Raw { json: data.into() });
@@ -127,7 +138,7 @@ fn request_body(
 ) -> Result<Value, ProviderError> {
     let mut messages = vec![json!({"role": "system", "content": request.system})];
     for message in request.messages {
-        append_message(&mut messages, message);
+        append_message(&mut messages, message, features.reasoning_content);
     }
     let tools = request
         .tools
@@ -162,8 +173,9 @@ fn request_body(
 
 /// Appends one history message in Chat Completions form. Tool results become
 /// `tool` messages, which must directly follow the assistant's tool calls.
-/// Thinking is dropped: its signature is meaningless to another provider.
-fn append_message(messages: &mut Vec<Value>, message: &Message) {
+/// Thinking is dropped, since its signature is meaningless to another
+/// provider, except this wire's own when the model takes it back.
+fn append_message(messages: &mut Vec<Value>, message: &Message, send_reasoning: bool) {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -203,6 +215,19 @@ fn append_message(messages: &mut Vec<Value>, message: &Message) {
                     assistant["content"] = Value::Null;
                 }
                 assistant["tool_calls"] = Value::Array(tool_calls);
+            }
+            let reasoning = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    } if signature == REASONING_CONTENT_SIGNATURE => Some(thinking.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            if send_reasoning && !reasoning.is_empty() {
+                assistant["reasoning_content"] = Value::String(reasoning);
             }
             messages.push(assistant);
         }
@@ -351,6 +376,53 @@ features = ["effort"]
         assert!(!body.to_string().contains("private reasoning"));
         assert!(body.get("tools").is_none());
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn reasoning_content_goes_back_only_to_the_model_that_wrote_it_and_takes_it() {
+        let body = sse(&[
+            json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Open "}}]}),
+            json!({"choices": [{"index": 0, "delta": {"reasoning_content": "it.\n"}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1",
+                "function": {"name": "read_file", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}),
+        ]);
+        let (base_url, _server) = serve_once("200 OK", body).await;
+        let mut provider = local_provider(&base_url);
+        provider.features.reasoning_content = true;
+        let reply = send(&provider).await.unwrap().message.content;
+        assert_eq!(reply.len(), 2, "{reply:?}");
+
+        let signed_elsewhere = ContentBlock::Thinking {
+            thinking: "private".into(),
+            signature: "sig".into(),
+        };
+        let messages = [Message::assistant_blocks(
+            std::iter::once(signed_elsewhere).chain(reply).collect(),
+        )];
+        let request = AgentMessageRequest::new("m", 10, &messages, &[]);
+        let assistant = |features| {
+            request_body(&request, features, &RequestOptions::default()).unwrap()["messages"][1]
+                .clone()
+        };
+        let sent = assistant(provider.features);
+        assert_eq!(sent["reasoning_content"], "Open it.\n");
+        assert_eq!(sent["tool_calls"][0]["id"], "call_1");
+        assert!(sent["content"].is_null());
+        let without = assistant(ModelFeatures::default());
+        assert!(without.get("reasoning_content").is_none(), "{without}");
+
+        let reads = |provider: &OpenAiChatProvider, name: &str, model: &str| {
+            provider.reads_thinking_from(Some(&crate::conversation::Origin {
+                provider: name.into(),
+                model: model.into(),
+            }))
+        };
+        assert!(reads(&provider, "local", "local-model"));
+        assert!(!reads(&provider, "local", "other-model"));
+        assert!(!reads(&provider, "other", "local-model"));
+        assert!(!provider.reads_thinking_from(None));
+        provider.features.reasoning_content = false;
+        assert!(!reads(&provider, "local", "local-model"));
     }
 
     #[test]

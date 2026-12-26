@@ -22,10 +22,13 @@ struct ToolCallState {
 pub(super) struct ChatStreamBuilder {
     received_bytes: usize,
     next_block: usize,
-    /// Reasoning text some servers stream (`reasoning_content` or
-    /// `reasoning`). Shown in Activity only: there is no signature to send
-    /// it back with, so it never enters the history.
+    /// The open block of the reasoning text some servers stream
+    /// (`reasoning_content` or `reasoning`), shown in Activity.
     reasoning_block: Option<usize>,
+    /// Whether the reply keeps its reasoning, for a model that takes it
+    /// back. Otherwise it never enters the history.
+    keep_reasoning: bool,
+    reasoning: Vec<(usize, String)>,
     text: Option<(usize, String)>,
     tool_calls: Vec<ToolCallState>,
     finish_reason: Option<String>,
@@ -35,6 +38,13 @@ pub(super) struct ChatStreamBuilder {
 }
 
 impl ChatStreamBuilder {
+    pub(super) fn new(keep_reasoning: bool) -> Self {
+        Self {
+            keep_reasoning,
+            ..Self::default()
+        }
+    }
+
     /// Whether `[DONE]` arrived.
     pub(super) fn ended(&self) -> bool {
         self.done
@@ -84,9 +94,17 @@ impl ChatStreamBuilder {
                 None => {
                     let index = self.start_block(BlockKind::Thinking, emit);
                     self.reasoning_block = Some(index);
+                    if self.keep_reasoning {
+                        self.reasoning.push((index, String::new()));
+                    }
                     index
                 }
             };
+            if self.keep_reasoning
+                && let Some((_, buffer)) = self.reasoning.last_mut()
+            {
+                buffer.push_str(text);
+            }
             emit(ProviderEvent::ThinkingDelta {
                 index,
                 text: text.to_string(),
@@ -231,7 +249,20 @@ impl ChatStreamBuilder {
         crate::providers::stop_reason_allows_release(Some(&stop_reason), has_tools)?;
         let mut invalid_tool_inputs = Vec::new();
 
-        let mut blocks = Vec::with_capacity(1 + self.tool_calls.len());
+        let mut blocks = self
+            .reasoning
+            .into_iter()
+            .map(|(index, thinking)| {
+                let signature = super::REASONING_CONTENT_SIGNATURE.to_string();
+                (
+                    index,
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
         if let Some((index, text)) = self.text {
             blocks.push((index, ContentBlock::Text { text }));
         }

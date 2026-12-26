@@ -62,6 +62,15 @@ api_key_env = "OPENAI_API_KEY"
 # base_url = "https://openrouter.ai/api/v1"
 # api_key_env = "OPENROUTER_API_KEY"
 
+# Fireworks AI: https://app.fireworks.ai (API keys). `socium models import
+# fireworks-ai` writes its serverless models to models.d/ with these
+# settings. session_header keeps a conversation on one prompt cache.
+# [providers.fireworks]
+# wire = "openai-chat"
+# base_url = "https://api.fireworks.ai/inference/v1"
+# api_key_env = "FIREWORKS_API_KEY"
+# session_header = "x-session-affinity"
+
 # Gemini API: https://aistudio.google.com/apikey (Google AI Studio).
 # base_url includes the API version. The key goes in x-goog-api-key;
 # OpenCode Zen serves the same wire at
@@ -103,10 +112,14 @@ max_output_tokens = 32000
 #   description = "..."
 #     One line shown in the /model picker.
 #   features = ["adaptive_thinking", "effort", "eager_input_streaming",
-#               "anthropic_text_editor", "prompt_caching"]
-#     Anthropic extensions to send; omit for compatible endpoints. On the
-#     OpenAI wires only "effort" applies: openai-chat sends it as
-#     reasoning_effort; on openai-responses it marks a reasoning model,
+#               "anthropic_text_editor", "prompt_caching",
+#               "reasoning_content"]
+#     Anthropic extensions to send; omit for compatible endpoints. On
+#     openai-chat two apply: "effort", sent as reasoning_effort, and
+#     "reasoning_content", which keeps the reasoning_content a model
+#     streams and sends it back to that model, as Fireworks requires
+#     between tool calls. Leave it out for an endpoint that rejects it.
+#     On openai-responses only "effort" applies: it marks a reasoning model,
 #     whose summaries are shown and whose encrypted reasoning is sent back
 #     across tool calls, and EFFORT is sent as reasoning.effort.
 #     On wire = "google" only "effort" applies too: it marks a thinking
@@ -164,3 +177,16 @@ max_output_tokens = 32000
 # features = ["effort"]
 # context_window = 1048576
 # max_output_tokens = 65536
+
+# GLM 5.3 on Fireworks; window from models.dev and prices from
+# https://docs.fireworks.ai/serverless/pricing, checked on 2026-12-26.
+# Uncomment with the provider.
+# [[models]]
+# alias = "fw-glm"
+# provider = "fireworks"
+# id = "accounts/fireworks/models/glm-5p3"
+# description = "GLM 5.3 on Fireworks"
+# features = ["effort", "reasoning_content"]
+# context_window = 1048573
+# max_output_tokens = 32000
+# price = { input = 1.4, output = 4.4, cache_read = 0.26 }
