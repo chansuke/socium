@@ -29,7 +29,9 @@ mod usage;
 mod workspace;
 pub use access::Grant;
 pub use control::{ApprovalAnswer, TaskControl};
+pub use conversation::ImageRef;
 pub use execution::SANDBOX_DESCRIPTION;
+pub use images::{ImageFile, ImageFiles};
 pub use session::{SessionStart, SessionSummary};
 pub use settings::{ApprovalMode, Settings};
 pub use transcript::{TranscriptEntry, TranscriptRole};
@@ -1872,6 +1874,16 @@ impl AgentService {
         transcript::transcript_entries(&self.messages, &self.events)
     }
 
+    /// The pictures of this session, for a client that shows them. It stays
+    /// usable while a turn runs.
+    pub fn image_files(&self) -> ImageFiles {
+        ImageFiles::new(images::ImageStore::new(session::session_file(
+            &self.workspace_root,
+            &self.session_id,
+            images::IMAGES_DIR_NAME,
+        )))
+    }
+
     /// Subagents started in this session, most recently updated first.
     pub fn subagent_runs(&self) -> std::io::Result<Vec<SubagentSummary>> {
         Ok(
@@ -2362,18 +2374,12 @@ mod tests {
         assert_eq!(
             entries,
             [
-                TranscriptEntry {
-                    role: TranscriptRole::User,
-                    text: "hello".into()
-                },
-                TranscriptEntry {
-                    role: TranscriptRole::Assistant,
-                    text: "answer".into()
-                },
-                TranscriptEntry {
-                    role: TranscriptRole::Tool { failed: false },
-                    text: "read_file src/lib.rs\nPath: src/lib.rs".into()
-                },
+                TranscriptEntry::new(TranscriptRole::User, "hello"),
+                TranscriptEntry::new(TranscriptRole::Assistant, "answer"),
+                TranscriptEntry::new(
+                    TranscriptRole::Tool { failed: false },
+                    "read_file src/lib.rs\nPath: src/lib.rs"
+                ),
             ]
         );
     }
@@ -2952,7 +2958,21 @@ mod tests {
             .unwrap();
             service.install_settings(settings);
 
-            service.submit("show the chart".into()).await.unwrap();
+            let live = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = live.clone();
+            service
+                .submit_with_progress("show the chart".into(), move |event| {
+                    if let crate::AgentProgress::ToolCallRecorded(entry) = event {
+                        recorded.lock().unwrap().push(entry);
+                    }
+                })
+                .await
+                .unwrap();
+            // A client sees the same pictures now as after a restart.
+            let mut saved = service.transcript_entries();
+            saved.retain(|entry| matches!(entry.role, TranscriptRole::Tool { .. }));
+            assert_eq!(*live.lock().unwrap(), saved);
+            assert_eq!(saved[0].images.len(), usize::from(vision));
 
             let requests = requests.lock().unwrap();
             let content = &requests[1]["messages"][2]["content"][0]["content"];

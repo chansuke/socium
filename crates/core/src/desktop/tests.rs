@@ -184,6 +184,69 @@ fn an_application_is_used_only_after_the_user_allowed_it() {
 }
 
 #[test]
+fn a_remote_user_sees_what_a_question_is_about_and_the_model_does_not() {
+    let session = Session::start(ComputerSettings::default());
+    let _editor = session
+        .server
+        .app("Editor", rect(0, 0, 100, 100), 0x00ff_0000);
+    let _other = session
+        .server
+        .app("Other", rect(200, 0, 100, 100), 0x0000_ff00);
+    let store = ImageStore::new(session.dir.path().join("images"));
+    let files = crate::images::ImageFiles::new(store.clone());
+    let work = session.work();
+    let input = json!({"actions": [click(50, 50)]});
+    let ask = || {
+        let mut shown = Vec::new();
+        let result = session.desktop.run(
+            COMPUTER_TOOL_NAME,
+            DesktopCall {
+                workspace_root: &work,
+                tool_use_id: "call",
+                input: &input,
+                control: &session.control,
+                images: &store,
+            },
+            &mut |event| {
+                if let AgentProgress::ApprovalRequested {
+                    request_id, image, ..
+                } = event
+                {
+                    let picture = image.map(|image| {
+                        let bytes = files.read(&image.file, false).unwrap().bytes;
+                        let pixels = image::load_from_memory(&bytes).unwrap().into_rgb8();
+                        (image, pixels)
+                    });
+                    shown.push(picture);
+                    assert!(session.control.answer(request_id, Deny));
+                }
+            },
+        );
+        (result.unwrap(), shown)
+    };
+
+    // At the host, the user sees the screen itself.
+    assert!(matches!(ask().1[..], [None]));
+
+    session.control.enable_approval_images();
+    let (result, shown) = ask();
+    let [Some((image, pixels))] = &shown[..] else {
+        panic!("one question with a picture")
+    };
+    assert_eq!(pixels.get_pixel(50, 50).0, [255, 0, 0]);
+    // Another application stays hidden from the picture too.
+    assert_ne!(pixels.get_pixel(250, 50).0, [0, 255, 0]);
+    // It is gone with the answer, and the model's own picture hides both.
+    assert!(files.read(&image.file, false).is_err());
+    let [seen] = result.images() else {
+        panic!("one screenshot")
+    };
+    let seen = files.read(&seen.file, false).unwrap().bytes;
+    let seen = image::load_from_memory(&seen).unwrap().into_rgb8();
+    assert_ne!(seen.get_pixel(50, 50).0, [255, 0, 0]);
+}
+
+#[test]
 fn a_providers_safety_check_is_asked_before_anything_runs() {
     let session = Session::start(ComputerSettings::default());
     let app = session.server.app("Editor", rect(0, 0, 100, 100), 0);

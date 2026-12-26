@@ -207,6 +207,7 @@ pub(crate) fn run_subagent<'a>(
                 input,
                 requested_by: _,
                 session_option,
+                image,
             } => on_progress(AgentProgress::ApprovalRequested {
                 request_id,
                 tool,
@@ -214,6 +215,7 @@ pub(crate) fn run_subagent<'a>(
                 input,
                 requested_by: Some(requested_by.clone()),
                 session_option,
+                image,
             }),
             // These would read as the main agent's own stream or calls; the
             // child's calls are in the Activity pane.

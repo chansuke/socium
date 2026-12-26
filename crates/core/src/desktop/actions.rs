@@ -1,7 +1,7 @@
 //! The `computer` tool: a list of actions on the screen, run in order.
 use super::{Shown, State, TICK, Turn, message};
 use crate::computer::x11::{Button, Frame, Screen, Selection};
-use crate::computer::{Access, App, Chord, Point, Rect, View};
+use crate::computer::{Access, App, Chord, Guard, Point, Rect, View};
 use crate::constants::COMPUTER_TOOL_NAME;
 use crate::conversation::{ToolContent, ToolDefinition};
 use crate::progress::AgentProgress;
@@ -124,6 +124,7 @@ pub(super) fn run(
             "Allowing this confirms it to the provider for this call.",
             None,
             None,
+            turn.picture(state, None),
             on_progress,
         )?;
     }
@@ -267,7 +268,7 @@ fn perform(
             };
             let app = require_at(turn, state, point, needed, on_progress)?;
             if button == Button::Middle
-                && turn.require_paste(&state.desktop, Selection::Primary, on_progress)?
+                && turn.require_paste(state, Selection::Primary, on_progress)?
             {
                 return_to(turn, state, app.as_ref())?;
             }
@@ -355,9 +356,7 @@ fn perform(
         "key" | "hold_key" => {
             let chord = Chord::parse(text()?).map_err(message)?;
             let app = require_focus(turn, state, on_progress)?;
-            if chord.pastes()
-                && turn.require_paste(&state.desktop, Selection::Clipboard, on_progress)?
-            {
+            if chord.pastes() && turn.require_paste(state, Selection::Clipboard, on_progress)? {
                 return_to(turn, state, app.as_ref())?;
             }
             if name == "hold_key" {
@@ -405,7 +404,7 @@ fn require_at(
 ) -> Result<Option<App>, ToolError> {
     let app = state.desktop.app_at(point).map_err(message)?;
     if let Some(app) = &app
-        && turn.require(app, needed, on_progress)?
+        && turn.require(state, app, needed, on_progress)?
     {
         return_to(turn, state, Some(app))?;
     }
@@ -419,7 +418,7 @@ fn require_focus(
 ) -> Result<Option<App>, ToolError> {
     let app = state.desktop.focused_app().map_err(message)?;
     if let Some(app) = &app
-        && turn.require(app, Access::Full, on_progress)?
+        && turn.require(state, app, Access::Full, on_progress)?
     {
         return_to(turn, state, Some(app))?;
     }
@@ -473,6 +472,13 @@ fn view(state: &State) -> Result<View, ToolError> {
         Some(view) => Ok(view),
         None => Ok(View::fit(screen(state)?.2.area, MAX_EDGE)),
     }
+}
+
+/// The screen as it is now, as far as `guard` lets it be seen, as a PNG.
+pub(super) fn screenshot(state: &State, guard: &dyn Guard) -> Result<Vec<u8>, ToolError> {
+    let (_, _, screen) = screen(state)?;
+    let frame = state.desktop.capture(screen.area, guard).map_err(message)?;
+    Ok(frame.png(MAX_EDGE).map_err(message)?.0)
 }
 
 /// The screen once it stops changing, with a name for it.

@@ -18,6 +18,8 @@ pub enum ApprovalAnswer {
 struct ControlState {
     cancelled: AtomicBool,
     interactive: AtomicBool,
+    /// The user may be away from the screen the model works on.
+    remote: AtomicBool,
     next_id: AtomicU64,
     approval: Mutex<Option<(u64, Option<ApprovalAnswer>)>>,
     /// Signalled under `approval` when an answer arrives or the task is
@@ -65,6 +67,14 @@ impl TaskControl {
     }
     pub fn enable_interactive_approval(&self) {
         self.0.interactive.store(true, Ordering::Release);
+    }
+    /// Sends a picture with a question about the desktop, for users who
+    /// answer from another device.
+    pub fn enable_approval_images(&self) {
+        self.0.remote.store(true, Ordering::Release);
+    }
+    pub(crate) fn wants_approval_images(&self) -> bool {
+        self.0.remote.load(Ordering::Acquire)
     }
     pub(crate) fn is_interactive(&self) -> bool {
         self.0.interactive.load(Ordering::Acquire)
@@ -169,6 +179,7 @@ impl TaskControl {
             ),
             requested_by: None,
             session_option: grant.as_ref().map(Grant::scope),
+            image: None,
         });
         let start = Instant::now();
         let mut pending = self.0.approval.lock().unwrap_or_else(|e| e.into_inner());

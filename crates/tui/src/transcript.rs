@@ -122,18 +122,9 @@ mod tests {
     #[test]
     fn transcript_entries_map_to_chat_speakers() {
         let entries = vec![
-            TranscriptEntry {
-                role: TranscriptRole::User,
-                text: "u".to_string(),
-            },
-            TranscriptEntry {
-                role: TranscriptRole::Assistant,
-                text: "a".to_string(),
-            },
-            TranscriptEntry {
-                role: TranscriptRole::System,
-                text: "s".to_string(),
-            },
+            TranscriptEntry::new(TranscriptRole::User, "u"),
+            TranscriptEntry::new(TranscriptRole::Assistant, "a"),
+            TranscriptEntry::new(TranscriptRole::System, "s"),
         ];
 
         let chat = transcript_entries_to_chat_entries(entries);
@@ -190,10 +181,10 @@ mod tests {
         let mut app = crate::app::App::for_test();
         app.show_thinking_indicator();
         app.apply_progress(socium_core::AgentProgress::ToolCallRecorded(
-            TranscriptEntry {
-                role: TranscriptRole::Tool { failed: true },
-                text: "run_command cargo test\nexit code 101".into(),
-            },
+            TranscriptEntry::new(
+                TranscriptRole::Tool { failed: true },
+                "run_command cargo test\nexit code 101",
+            ),
         ));
         assert_eq!(app.messages.len(), 1);
         assert!(app.messages[0].speaker == Speaker::Tool { failed: true });
