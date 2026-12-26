@@ -537,9 +537,12 @@ mod tests {
                 deny_apps: vec!["Mail".into()],
             },
         );
-        // Installed by root, as the system's programs are.
-        let env = std::fs::canonicalize("/usr/bin/env").unwrap();
-        if is_installed_by_root(&env) && file_name(&env) == "env" {
+        // Installed by root, as the system's programs are. The Nix build
+        // sandbox has no such file.
+        if let Ok(env) = std::fs::canonicalize("/usr/bin/env")
+            && is_installed_by_root(&env)
+            && file_name(&env) == "env"
+        {
             assert!(catalog.is_allowed(&app(env.to_str().unwrap(), "Any")));
         }
         assert!(!catalog.is_allowed(&app("/tmp/built", "Notes")));
