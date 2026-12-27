@@ -3054,7 +3054,9 @@ mod tests {
         let (display, home) = (server.display.clone(), home.path().display().to_string());
         service.env = std::sync::Arc::new(move |name| match name {
             "DISPLAY" => Some(display.clone()),
-            "HOME" => Some(home.clone()),
+            // Without loginctl, which would tell of the lock of the machine
+            // that runs the tests.
+            "HOME" | "PATH" => Some(home.clone()),
             _ => None,
         });
         let refused = service.set_computer(true).unwrap_err().to_string();

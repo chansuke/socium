@@ -39,7 +39,7 @@ impl Session {
         control: &TaskControl,
     ) -> Result<DesktopControl, String> {
         let in_dir = |name: &str| Some(dir.join(name).to_str().unwrap().to_string());
-        DesktopControl::start(
+        let mut desktop = DesktopControl::start(
             rules,
             &dir.join("work"),
             &|name| match name {
@@ -52,7 +52,10 @@ impl Session {
                 _ => None,
             },
             control,
-        )
+        )?;
+        // The screen of the machine that runs the tests may be locked.
+        desktop.is_screen_locked = Box::new(|| false);
+        Ok(desktop)
     }
 
     fn work(&self) -> PathBuf {
@@ -181,6 +184,47 @@ fn an_application_is_used_only_after_the_user_allowed_it() {
     // The other application stays hidden.
     assert!(done.unwrap().as_str().contains("not allowed: Mail"));
     assert_eq!(app.buttons().len(), 4);
+}
+
+#[test]
+fn a_locked_screen_is_neither_seen_nor_operated() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let mut session = Session::start(ComputerSettings::default());
+    let app = session
+        .server
+        .app("Editor", rect(0, 0, 100, 100), 0x00ff_0000);
+    let locked = Arc::new(AtomicBool::new(true));
+    let now = locked.clone();
+    session.desktop.is_screen_locked = Box::new(move || now.load(Relaxed));
+
+    let (result, asked) = session.act(json!([click(50, 50)]), AllowForSession);
+    let refused = result.unwrap_err();
+    assert!(refused.contains("The screen is locked"), "{refused}");
+    assert!(asked.is_empty());
+
+    // It gets locked while the question waits.
+    locked.store(false, Relaxed);
+    let actions = json!({"actions": [click(50, 50)]});
+    let (result, asked) = session.call(COMPUTER_TOOL_NAME, actions, || {
+        locked.store(true, Relaxed);
+        AllowOnce
+    });
+    let refused = result.unwrap_err();
+    assert!(
+        refused.contains("failed: The screen is locked"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("No screenshot could be taken"),
+        "{refused}"
+    );
+    assert_eq!(asked.len(), 1);
+    assert!(app.buttons().is_empty());
+
+    locked.store(false, Relaxed);
+    let (result, _) = session.act(json!([click(50, 50)]), AllowOnce);
+    result.unwrap();
+    assert_eq!(app.buttons().len(), 2);
 }
 
 #[test]

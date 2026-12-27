@@ -196,6 +196,7 @@ fn perform(
     action: &Action,
     on_progress: &mut dyn FnMut(AgentProgress),
 ) -> Result<Shown, ToolError> {
+    turn.refuse_locked_screen()?;
     let name = action.action.as_str();
     let done = |line: String| Ok((line, None));
     let at = |state: &State, point: Option<[i64; 2]>, field: &str| {
@@ -483,6 +484,7 @@ pub(super) fn screenshot(state: &State, guard: &dyn Guard) -> Result<Vec<u8>, To
 
 /// The screen once it stops changing, with a name for it.
 fn settled(turn: &Turn<'_>, state: &State) -> Result<(String, Frame), ToolError> {
+    turn.refuse_locked_screen()?;
     let (index, count, screen) = screen(state)?;
     let name = if count == 1 {
         "the screen".to_string()
