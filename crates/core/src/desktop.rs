@@ -56,6 +56,8 @@ pub(crate) struct DesktopControl {
     catalog: Catalog,
     env: programs::HostEnv,
     lock_path: PathBuf,
+    /// Whether the user's screen is locked now.
+    is_screen_locked: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 struct State {
@@ -116,6 +118,7 @@ impl DesktopControl {
         let env = programs::HostEnv::read(env, &workspace);
         let catalog = Catalog::read(&env.data_dirs, &env.path, &workspace, settings.clone());
         let lock_path = env.lock_path()?;
+        let is_screen_locked = Box::new(env.screen_lock());
         Ok(Self {
             _watch: watch,
             interrupts,
@@ -129,6 +132,7 @@ impl DesktopControl {
             catalog,
             env,
             lock_path,
+            is_screen_locked,
         })
     }
 
@@ -157,6 +161,7 @@ impl DesktopControl {
             since: Cell::new(Instant::now()),
             surroundings: Surroundings::of(&state.desktop).map_err(|err| err.to_string())?,
         };
+        turn.refuse_locked_screen()?;
         turn.wait_for_user()?;
         match name {
             COMPUTER_TOOL_NAME => actions::run(&turn, &mut state, on_progress),
@@ -457,10 +462,21 @@ impl Turn<'_> {
         self.since.set(Instant::now());
         interrupts.arm(true);
         if approved {
-            Ok(())
+            // They may have answered from another device.
+            self.refuse_locked_screen()
         } else {
             Err("Denied by the user. Do not ask for the same again; ask the user how to proceed if it is needed.".into())
         }
+    }
+
+    /// Behind a lock screen the windows look as usual, but the lock screen
+    /// takes the input. This asks another program, so it is not for the time
+    /// when the X server serves no one else.
+    fn refuse_locked_screen(&self) -> Result<(), ToolError> {
+        if (self.session.is_screen_locked)() {
+            return Err("The screen is locked. Nothing can be seen or operated until the user unlocks it; ask them to, and do not retry before".into());
+        }
+        Ok(())
     }
 
     /// Waits until the user has let go of the mouse and the keyboard.

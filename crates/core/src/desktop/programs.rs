@@ -109,6 +109,31 @@ impl HostEnv {
         Ok(dir.join("desktop.lock"))
     }
 
+    /// Tells whether the user's graphical session is locked, as the desktop
+    /// reports it to systemd-logind. Without logind it is taken as unlocked.
+    pub(super) fn screen_lock(&self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let loginctl = apps::find_program("loginctl", &self.path);
+        let show = move |arguments: &[&str]| {
+            let output = Command::new(loginctl.as_ref()?)
+                .args(arguments)
+                .env_clear()
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
+            (output.status.success() && !value.is_empty()).then_some(value)
+        };
+        move || {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let user = unsafe { libc::getuid() }.to_string();
+            show(&["show-user", &user, "--property=Display", "--value"])
+                .and_then(|session| {
+                    show(&["show-session", &session, "--property=LockedHint", "--value"])
+                })
+                .is_some_and(|hint| hint == "yes")
+        }
+    }
+
     fn command(&self, program: &Path, arguments: &[String]) -> Command {
         let mut command = Command::new(program);
         command
