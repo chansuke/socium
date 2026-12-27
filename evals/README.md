@@ -239,7 +239,7 @@ and a slow provider can cause a timeout, so compare `model_seconds` instead.
 
 ```sh
 nix develop -c python3 evals/run.py --self-check
-nix develop -c bash -c 'cargo build && python3 -m unittest evals/test_evals.py'
+nix develop -c bash -c 'cargo build && python3 evals/run_tests.py'
 ```
 
 `--self-check` confirms that every check fails on the untouched repository

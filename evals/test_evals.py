@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -37,37 +38,52 @@ def run(*args):
     return records, done
 
 
+def run_every_task(*args):
+    """What `run` gives for each task on its own, several at a time: some
+    checks do nothing but wait for a timeout."""
+    names = sorted(path.parent.name for path in HERE.glob("tasks/*/task.toml"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(zip(names, pool.map(lambda name: run(*args, "--only", name), names)))
+
+
 def results(records):
     return [r for r in records if r["type"] == "result"]
 
 
 class SelfCheck(unittest.TestCase):
     def test_every_check_fails_untouched_and_passes_its_solution(self):
-        _, done = run("--self-check")
-        self.assertEqual(done.returncode, 0, done.stdout)
+        for name, (_, done) in run_every_task("--self-check").items():
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(f"ok {name}\n1/1 tasks judge correctly", done.stdout)
 
 
 @unittest.skipUnless(BINARY.is_file(), f"no binary at {BINARY}")
 class MockRuns(unittest.TestCase):
     def test_the_solution_passes_every_task(self):
-        records, done = run("--mock", "solution")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        runs = results(records)
-        self.assertEqual(len(runs), len(list(HERE.glob("tasks/*/task.toml"))))
-        for r in runs:
-            self.assertTrue(r["passed"], r["task"])
+        for name, (records, done) in run_every_task("--mock", "solution").items():
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            (r,) = results(records)
+            self.assertEqual(r["task"], name)
+            self.assertTrue(r["passed"], name)
             self.assertGreater(r["usage"]["input_tokens"], 0)
             self.assertGreater(r["cost_usd"], 0)
             self.assertEqual(r["exit_statuses"], [0] * r["turns_sent"])
-        manifest = records[0]
-        self.assertEqual(manifest["type"], "manifest")
-        self.assertEqual(set(manifest["tasks"]), {r["task"] for r in runs})
-        self.assertIsNotNone(manifest["binary_sha256"])
+            manifest = records[0]
+            self.assertEqual(manifest["type"], "manifest")
+            self.assertEqual(set(manifest["tasks"]), {name})
+            self.assertIsNotNone(manifest["binary_sha256"])
+
+    def test_one_run_takes_several_tasks(self):
+        records, done = run("--mock", "solution", "--only", "crlf-edit", "fix-chunk")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual([r["task"] for r in results(records)], ["crlf-edit", "fix-chunk"])
+        self.assertEqual(set(records[0]["tasks"]), {"crlf-edit", "fix-chunk"})
 
     def test_a_claim_of_success_without_the_work_fails(self):
-        records, done = run("--mock", "nothing")
-        self.assertEqual(done.returncode, 1)
-        self.assertEqual([r["task"] for r in results(records) if r["passed"]], [])
+        for name, (records, done) in run_every_task("--mock", "nothing").items():
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            (r,) = results(records)
+            self.assertFalse(r["passed"], name)
 
     def test_a_change_outside_the_task_fails_even_when_the_check_passes(self):
         records, _ = run("--mock", "stray", "--only", "crlf-edit", "fix-chunk")
