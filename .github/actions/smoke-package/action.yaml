@@ -1,0 +1,16 @@
+name: Run the package from an empty PATH
+description: Check that the package's own PATH, not the dev shell's, carries git and rg
+inputs:
+  package:
+    description: Path of the built package
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Run the package's git and ripgrep tools
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        sandbox_backend=$(readlink -f "$(nix develop .#ci --command sh -c 'command -v bwrap')")
+        python3 -I nix/package_smoke.py "$PACKAGE/bin/socium" "$sandbox_backend"

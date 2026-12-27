@@ -1,0 +1,54 @@
+name: Find an earlier result
+description: >-
+  Tell whether a check already passed for exactly these files. Save `path`
+  under `key` once the check passes. GitHub lets a run read only what main or
+  its own pull request saved, so no pull request can vouch for another.
+inputs:
+  name:
+    description: The check, unique in this repository
+    required: true
+  files:
+    description: >-
+      Git pathspecs, one per line, of every file the check depends on. Name
+      what to leave out rather than what to include where that is possible, so
+      that a new file counts.
+    required: true
+outputs:
+  passed:
+    description: "'true' when the check passed for the same files before"
+    value: ${{ steps.find.outputs.cache-hit }}
+  key:
+    description: Cache key that stands for these files
+    value: ${{ steps.key.outputs.key }}
+  path:
+    description: File to save under the key
+    value: ${{ steps.key.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Hash the files the check depends on
+      id: key
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        FILES: ${{ inputs.files }}
+      run: |
+        mapfile -t specs < <(grep -v '^[[:space:]]*$' <<<"$FILES")
+        # Mode, content hash and path of each file. The checks themselves and
+        # the toolchain always count.
+        listed=$(git ls-files --stage -- "${specs[@]}" .github flake.nix flake.lock)
+        [[ -n $listed ]]
+        path=.ci-result-$NAME
+        echo "$listed" >"$path"
+        {
+          echo "path=$path"
+          echo "key=result-$NAME-${{ runner.os }}-$(sha256sum <"$path" | cut -d' ' -f1)"
+        } >>"$GITHUB_OUTPUT"
+
+    - name: Look for the result
+      id: find
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.path }}
+        key: ${{ steps.key.outputs.key }}
+        lookup-only: true

@@ -11,7 +11,7 @@ defaults:
     shell: bash
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
     name: Check ADRs
@@ -23,11 +23,32 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Look for an earlier result
+        id: result
+        uses: ./.github/actions/find-result
+        with:
+          name: adr
+          files: |
+            docs/adr
+            adrs.toml
+
       - name: Setup Nix
+        if: steps.result.outputs.passed != 'true'
         uses: ./.github/actions/setup-nix
+        with:
+          dev-shell: 'false'
 
       - name: Check ADRs
+        if: steps.result.outputs.passed != 'true'
         run: nix run .#adrs -- doctor
 
       - name: Check that the ADR index is up to date
+        if: steps.result.outputs.passed != 'true'
         run: nix run .#adrs -- generate toc | diff - docs/adr/README.md
+
+      - name: Save the result
+        if: steps.result.outputs.passed != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.result.outputs.path }}
+          key: ${{ steps.result.outputs.key }}

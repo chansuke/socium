@@ -3,6 +3,10 @@ description: Run cargo test
 runs:
   using: composite
   steps:
+    # The tests mostly wait, for processes and timeouts, so more of them than
+    # the runner has processors run at a time.
     - name: Run cargo test
       shell: bash
-      run: nix develop --command cargo test --all-targets --all-features
+      env:
+        RUST_TEST_THREADS: 12
+      run: nix develop .#ci --command cargo test --all-targets --all-features
