@@ -239,6 +239,10 @@ have rested for a second. It shares the one pointer and focus with you, so it
 cannot work in the background. One session on the machine can use the desktop
 at a time.
 
+While your screen is locked, the model can neither see nor operate the desktop.
+Socium learns of the lock from systemd-logind, which GNOME tells. It does not
+notice a screen locker that does not report there.
+
 Screenshots are kept in the session's directory under `.socium/` and are sent
 to the model provider. [Web and mobile clients](clients.md) show them too.
 
