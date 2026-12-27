@@ -42,7 +42,11 @@ jobs:
       - name: Install the dependencies
         if: steps.result.outputs.passed != 'true'
         run: npm ci
-      - name: Lint, test and bundle the clients
+      # On its own: some tests limit how long a piece of work may take.
+      - name: Test the clients
+        if: steps.result.outputs.passed != 'true'
+        run: npm run test:clients
+      - name: Lint and bundle the clients
         if: steps.result.outputs.passed != 'true'
         run: |
           # Side by side, each with its own log, and all of them to the end.
@@ -55,7 +59,6 @@ jobs:
           }
           start lint npm run lint
           start typecheck npm run typecheck
-          start test npm run test:clients
           start web npm run build:web
           start android npm run bundle:android -w @socium/mobile
           start ios npm run bundle:ios -w @socium/mobile
