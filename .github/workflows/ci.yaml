@@ -10,47 +10,75 @@ permissions:
 defaults:
   run:
     shell: bash
+# A push to main always finishes, since pull requests use what it caches.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # Incremental data only helps local rebuilds and bloats the cache. Line
+  # tables are what a backtrace needs, and make a smaller cache.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 jobs:
-  check:
-    name: Format, Lint and Test
+  plan:
+    name: Look for an earlier result
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      # Incremental data only helps local rebuilds and bloats the cache.
-      CARGO_INCREMENTAL: 0
+    timeout-minutes: 5
+    outputs:
+      passed: ${{ steps.result.outputs.passed }}
+      key: ${{ steps.result.outputs.key }}
+      path: ${{ steps.result.outputs.path }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # It reads the documentation, so it runs whatever the jobs below do.
       - name: Check the feature map
         run: scripts/check-feature-map.sh
 
+      # Left out is only what no job below reads: the clients and the
+      # documentation have checks of their own.
+      - name: Look for an earlier result
+        id: result
+        uses: ./.github/actions/find-result
+        with:
+          name: ci
+          files: |
+            .
+            :(exclude)docs
+            :(exclude)apps
+            :(exclude)packages
+            :(exclude)bench
+            :(exclude,glob)*.md
+            :(exclude)package.json
+            :(exclude)package-lock.json
+            :(exclude)tsconfig.clients.json
+            :(exclude)eslint.config.mjs
+            :(exclude)renovate.json
+            :(exclude)adrs.toml
+
+  lint:
+    name: Format and lint
+    needs: plan
+    if: needs.plan.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Setup Nix
         uses: ./.github/actions/setup-nix
-        with:
-          cachix-auth-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CACHIX_AUTH_TOKEN || '' }}
 
-      # Compiled dependencies for Clippy and the tests. Pushes to main save
-      # them; pull requests only restore, so they do not fill the cache.
-      - name: Restore cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore compiled dependencies
+        id: cache
+        uses: ./.github/actions/cargo-cache
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-
-      - name: Permit sandbox backend user namespaces
-        uses: ./.github/actions/permit-sandbox-backend
+          name: clippy
 
       - name: Verify formatting
         uses: ./.github/actions/run-fmt
@@ -58,35 +86,179 @@ jobs:
       - name: Run Clippy
         uses: ./.github/actions/run-clippy
 
+      - name: Save compiled dependencies
+        uses: ./.github/actions/save-cargo-cache
+        with:
+          key: ${{ steps.cache.outputs.key }}
+          found: ${{ steps.cache.outputs.found }}
+
+  test:
+    name: Test
+    needs: plan
+    if: needs.plan.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+
+      - name: Restore compiled dependencies
+        id: cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: test
+
+      - name: Permit sandbox backend user namespaces
+        uses: ./.github/actions/permit-sandbox-backend
+
       - name: Run tests
         uses: ./.github/actions/run-test
 
-      - name: Check the evaluation with a mock model
-        run: nix develop --command bash -c 'cargo build && python3 -m unittest evals/test_evals.py'
+      - name: Remove CI sandbox backend profile
+        if: always()
+        uses: ./.github/actions/remove-sandbox-permission
 
-      - name: Save cargo cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Save compiled dependencies
+        uses: ./.github/actions/save-cargo-cache
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          key: ${{ steps.cache.outputs.key }}
+          found: ${{ steps.cache.outputs.found }}
 
-      - name: Build Nix package
-        run: nix build .#default
+  evals:
+    name: Evaluation with a mock model
+    needs: plan
+    if: needs.plan.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # The package's own PATH, not the dev shell's, must carry git and rg.
-      - name: Run the package's git and ripgrep tools from an empty PATH
-        run: |
-          sandbox_backend=$(readlink -f "$(nix develop --command sh -c 'command -v bwrap')")
-          python3 -I nix/package_smoke.py result/bin/socium "$sandbox_backend"
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+
+      - name: Restore compiled dependencies
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: test
+
+      - name: Permit sandbox backend user namespaces
+        uses: ./.github/actions/permit-sandbox-backend
+
+      - name: Check the evaluation with a mock model
+        run: nix develop .#ci --command bash -c 'cargo build && python3 evals/run_tests.py'
 
       - name: Remove CI sandbox backend profile
         if: always()
+        uses: ./.github/actions/remove-sandbox-permission
+
+  # The package is built and tested here without the release profile, whose
+  # link-time optimization takes most of a build. The Benchmark workflow
+  # builds the release package of every pull request.
+  package:
+    name: Package and its tests in the Nix sandbox
+    needs: plan
+    if: needs.plan.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+        with:
+          cachix-auth-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CACHIX_AUTH_TOKEN || '' }}
+
+      - name: Permit sandbox backend user namespaces
+        uses: ./.github/actions/permit-sandbox-backend
+
+      - name: Build and test the package
+        run: nix build .#checked --print-build-logs
+
+      - name: Run the package's git and ripgrep tools from an empty PATH
+        uses: ./.github/actions/smoke-package
+        with:
+          package: result
+
+      - name: Remove CI sandbox backend profile
+        if: always()
+        uses: ./.github/actions/remove-sandbox-permission
+
+  # Puts the release package in the cache, from which users install it and
+  # the Benchmark workflow takes the parent of a pull request.
+  release:
+    name: Release package
+    needs: plan
+    if: github.event_name == 'push' && needs.plan.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+        with:
+          cachix-auth-token: ${{ github.ref == 'refs/heads/main' && secrets.CACHIX_AUTH_TOKEN || '' }}
+
+      - name: Permit sandbox backend user namespaces
+        uses: ./.github/actions/permit-sandbox-backend
+
+      - name: Build the package
+        run: nix build .#default
+
+      - name: Run the package's git and ripgrep tools from an empty PATH
+        uses: ./.github/actions/smoke-package
+        with:
+          package: result
+
+      - name: Remove CI sandbox backend profile
+        if: always()
+        uses: ./.github/actions/remove-sandbox-permission
+
+  # The required check. GitHub counts a skipped job as passed, so this one
+  # always runs and says itself whether the others passed.
+  check:
+    name: Format, Lint and Test
+    needs: [plan, lint, test, evals, package, release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the results of the other jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          PASSED_BEFORE: ${{ needs.plan.outputs.passed }}
+          PUSH: ${{ github.event_name == 'push' }}
         run: |
-          if [[ -f "$RUNNER_TEMP/socium-ci-bwrap.apparmor" ]]; then
-            sudo apparmor_parser -R "$RUNNER_TEMP/socium-ci-bwrap.apparmor"
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e --arg before "$PASSED_BEFORE" --arg push "$PUSH" '
+            .plan.result == "success" and
+            ($before == "true" or (
+              ([.lint, .test, .evals, .package] | all(.result == "success")) and
+              (.release.result == (if $push == "true" then "success" else "skipped" end))
+            ))' <<<"$NEEDS" >/dev/null
+          if [[ $PASSED_BEFORE == true ]]; then
+            echo "These files passed before, so nothing was run again." >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "${{ needs.plan.outputs.key }}" >"${{ needs.plan.outputs.path }}"
           fi
+
+      - name: Save the result
+        if: needs.plan.outputs.passed != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ needs.plan.outputs.path }}
+          key: ${{ needs.plan.outputs.key }}

@@ -12,7 +12,7 @@ defaults:
     shell: bash
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   bench:
     name: Compare with the parent commit
@@ -28,24 +28,52 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      # Without a change to the package or the benchmark there is nothing to
+      # compare. Left out is only what neither of them reads.
+      - name: Look for a change to measure
+        id: change
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- . ':(exclude)docs' ':(exclude)apps' \
+            ':(exclude)packages' ':(exclude,glob)*.md' ':(exclude)package.json' \
+            ':(exclude)package-lock.json' ':(exclude)tsconfig.clients.json' \
+            ':(exclude)eslint.config.mjs' ':(exclude)renovate.json' ':(exclude)adrs.toml'; then
+            echo "Nothing that the benchmark measures has changed." >>"$GITHUB_STEP_SUMMARY"
+            echo "measure=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "measure=true" >>"$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Nix
+        if: steps.change.outputs.measure == 'true'
         uses: ./.github/actions/setup-nix
 
       - name: Permit sandbox backend user namespaces
+        if: steps.change.outputs.measure == 'true'
         uses: ./.github/actions/permit-sandbox-backend
 
       # The release package, as users install it. Pushes to main put it in
       # the cache, so the parent is usually downloaded, not built.
       - name: Build the parent and this commit
+        if: steps.change.outputs.measure == 'true'
         run: |
-          nix build "git+file://$PWD?rev=$(git rev-parse HEAD^1)&shallow=1#default" --out-link base
+          # Side by side: most of a build is one thread of link-time optimization.
+          nix build "git+file://$PWD?rev=$(git rev-parse HEAD^1)&shallow=1#default" --out-link base &
+          parent=$!
           nix build .#default --out-link head
+          wait "$parent"
+
+      - name: Run the package's git and ripgrep tools from an empty PATH
+        if: steps.change.outputs.measure == 'true'
+        uses: ./.github/actions/smoke-package
+        with:
+          package: head
 
       - name: Run the benchmark
+        if: steps.change.outputs.measure == 'true'
         run: |
           # Failed runs fail the job, after the table that lists them.
           status=0
-          nix develop --command python3 bench/run.py \
+          nix develop .#ci --command python3 bench/run.py \
             --binary base=base/bin/socium --binary head=head/bin/socium \
             --repeat 7 --out bench.json || status=$?
           {
@@ -64,7 +92,4 @@ jobs:
 
       - name: Remove CI sandbox backend profile
         if: always()
-        run: |
-          if [[ -f "$RUNNER_TEMP/socium-ci-bwrap.apparmor" ]]; then
-            sudo apparmor_parser -R "$RUNNER_TEMP/socium-ci-bwrap.apparmor"
-          fi
+        uses: ./.github/actions/remove-sandbox-permission

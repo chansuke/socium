@@ -1,0 +1,11 @@
+name: Remove CI sandbox backend profile
+description: Unload what permit-sandbox-backend loaded
+runs:
+  using: composite
+  steps:
+    - name: Remove the AppArmor profile
+      shell: bash
+      run: |
+        if [[ -f "$RUNNER_TEMP/socium-ci-bwrap.apparmor" ]]; then
+          sudo apparmor_parser -R "$RUNNER_TEMP/socium-ci-bwrap.apparmor"
+        fi

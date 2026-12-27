@@ -4,6 +4,9 @@ inputs:
   cachix-auth-token:
     description: Cachix authentication token
     required: false
+  dev-shell:
+    description: Whether to download the toolchain, the flake's `ci` dev shell
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -27,5 +30,6 @@ runs:
         name: chansuke
         authToken: ${{ inputs.cachix-auth-token }}
     - name: Load Nix development environment
+      if: inputs.dev-shell == 'true'
       shell: bash
-      run: nix develop --command true
+      run: nix develop .#ci --command true

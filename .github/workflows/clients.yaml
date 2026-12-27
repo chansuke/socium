@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -18,15 +18,63 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Look for an earlier result
+        id: result
+        uses: ./.github/actions/find-result
+        with:
+          name: clients
+          files: |
+            .
+            :(exclude)crates
+            :(exclude)docs
+            :(exclude)evals
+            :(exclude)bench
+            :(exclude)nix
+            :(exclude,glob)*.md
+            :(exclude)Cargo.toml
+            :(exclude)Cargo.lock
       - name: Set up Node.js
+        if: steps.result.outputs.passed != 'true'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run test:clients
-      - run: npm run build:web
-      - run: npm run bundle:android -w @socium/mobile
-      - run: npm run bundle:ios -w @socium/mobile
+      - name: Install the dependencies
+        if: steps.result.outputs.passed != 'true'
+        run: npm ci
+      - name: Lint, test and bundle the clients
+        if: steps.result.outputs.passed != 'true'
+        run: |
+          # Side by side, each with its own log, and all of them to the end.
+          declare -A jobs
+          start() {
+            local name=$1
+            shift
+            "$@" >"$RUNNER_TEMP/$name.log" 2>&1 &
+            jobs[$name]=$!
+          }
+          start lint npm run lint
+          start typecheck npm run typecheck
+          start test npm run test:clients
+          start web npm run build:web
+          start android npm run bundle:android -w @socium/mobile
+          start ios npm run bundle:ios -w @socium/mobile
+          failed=0
+          for name in "${!jobs[@]}"; do
+            status=0
+            wait "${jobs[$name]}" || status=$?
+            echo "::group::$name: exit $status"
+            cat "$RUNNER_TEMP/$name.log"
+            echo "::endgroup::"
+            if ((status != 0)); then
+              echo "::error::$name failed"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Save the result
+        if: steps.result.outputs.passed != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.result.outputs.path }}
+          key: ${{ steps.result.outputs.key }}

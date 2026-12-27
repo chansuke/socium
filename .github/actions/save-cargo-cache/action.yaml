@@ -1,0 +1,30 @@
+name: Save compiled dependencies
+description: >-
+  Save what cargo-cache restores. Pull requests only restore, so that they do
+  not fill the cache.
+inputs:
+  key:
+    description: The key cargo-cache gave
+    required: true
+  found:
+    description: Whether cargo-cache found that key
+    required: true
+runs:
+  using: composite
+  steps:
+    # The crates of this repository are compiled again in every run.
+    - name: Leave out this repository's crates
+      if: github.event_name != 'pull_request' && inputs.found != 'true'
+      shell: bash
+      run: nix develop .#ci --command cargo clean -p socium-core -p socium-tui
+
+    - name: Save
+      if: github.event_name != 'pull_request' && inputs.found != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: ${{ inputs.key }}
