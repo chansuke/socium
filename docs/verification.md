@@ -47,7 +47,7 @@ when its code is gone or a test now catches the mistake on its own.
 
 - Paths: `flake.nix`, `crates/tui/tests/*`, `*.example`
 - Added lines: `include_str!|include_bytes!|Command::new\("git"\)|(canonicalize|metadata|open|read|read_to_string)\("/`
-- Check: Run `nix build .#default`. Its check phase has no network, no home
+- Check: Run `nix build .#checked`. Its check phase has no network, no home
   directory, no `/usr`, and only the files in the flake's source set, so a
   test that reads a file outside `crates/`, starts Git or the binary, or needs
   CA certificates can pass under `cargo test` and still fail there. With

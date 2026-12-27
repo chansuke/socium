@@ -18,8 +18,15 @@ nix develop
 cargo fmt --all --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
-nix build .#default
+nix build .#checked
 ```
+
+`.#checked` is the package without optimization, built only when its tests pass
+in the Nix sandbox. `.#default` is the release package and runs no tests.
+
+CI does not run a check again for files it already passed on main or in the
+same pull request. To run it anyway, remove the `result-` cache on the
+repository's Actions page.
 
 Run the application from a checkout with
 `nix develop -c cargo run --locked -p socium-tui`, or build and run the

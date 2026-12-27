@@ -91,68 +91,83 @@
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
           };
-          # Only the shipped binary needs the release profile's LTO. With it,
-          # linking the test binaries took most of the package build.
-          testProfile = "--config profile.release.lto=false --config profile.release.codegen-units=16";
+          # Only the shipped binary needs the release profile, whose LTO takes
+          # most of a build. The tests run in the package built without it.
+          testedArgs = commonArgs // {
+            CARGO_PROFILE = "dev";
+            CARGO_PROFILE_DEV_DEBUG = "0";
+            # The tests mostly wait, for processes and timeouts.
+            RUST_TEST_THREADS = "12";
+          };
           # Dependencies alone, built from Cargo.toml and Cargo.lock. Its
           # output stays the same until they change, so the Cachix cache
           # serves it to later builds.
-          cargoArtifacts = craneLib.buildDepsOnly (
-            commonArgs // { cargoTestExtraArgs = "--no-run ${testProfile}"; }
-          );
+          cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { doCheck = false; });
           # Every crate's source, which also holds the license texts that
           # copies of the binary must carry.
           cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
+          package =
+            args:
+            craneLib.buildPackage (
+              args
+              // {
+                inherit cargoVendorDir;
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+                nativeCheckInputs = [
+                  pkgs.gitMinimal
+                  pkgs.ripgrep
+                ]
+                ++ lib.optionals pkgs.stdenv.isLinux [
+                  (sandboxBackend pkgs)
+                  pkgs.util-linux # setsid for detached-descendant enforcement tests
+                  pkgs.xvfb # a display of their own for the desktop tests
+                  # Toolchains that the sandbox acceptance test runs.
+                  pkgs.python3
+                  pkgs.nodejs
+                ];
+
+                # Socium's license, then each vendored crate's license texts.
+                postInstall = ''
+                  doc="$out/share/doc/socium"
+                  mkdir -p "$doc"
+                  cp ${./LICENSE} "$doc/LICENSE"
+                  ${pkgs.python3}/bin/python3 -I ${./nix}/test_third_party_licenses.py
+                  ${pkgs.python3}/bin/python3 -I ${./nix}/third-party-licenses.py \
+                    ${cargoVendorDir} ${pkgs.spdx-license-list-data.text}/text \
+                    > "$doc/THIRD-PARTY-LICENSES"
+                '';
+
+                postFixup = ''
+                  wrapProgram "$out/bin/socium" \
+                    --prefix PATH : "${
+                      lib.makeBinPath (
+                        [
+                          # Without Perl and Python, which take up most of
+                          # git's closure and nothing here runs.
+                          pkgs.gitMinimal
+                          pkgs.ripgrep
+                        ]
+                        ++ lib.optionals pkgs.stdenv.isLinux [ (sandboxBackend pkgs) ]
+                      )
+                    }" \
+                    --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" \
+                    --set-default NIX_SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+                '';
+              }
+            );
         in
         {
-          default = craneLib.buildPackage (
+          # What users install. `checked` runs its tests.
+          default = package (
             commonArgs
             // {
-              inherit cargoArtifacts cargoVendorDir;
-              cargoTestExtraArgs = testProfile;
-              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
-              nativeCheckInputs = [
-                pkgs.gitMinimal
-                pkgs.ripgrep
-              ]
-              ++ lib.optionals pkgs.stdenv.isLinux [
-                (sandboxBackend pkgs)
-                pkgs.util-linux # setsid for detached-descendant enforcement tests
-                pkgs.xvfb # a display of their own for the desktop tests
-                # Toolchains the sandbox acceptance test runs.
-                pkgs.python3
-                pkgs.nodejs
-              ];
-
-              # Socium's license, then each vendored crate's license texts.
-              postInstall = ''
-                doc="$out/share/doc/socium"
-                mkdir -p "$doc"
-                cp ${./LICENSE} "$doc/LICENSE"
-                ${pkgs.python3}/bin/python3 -I ${./nix}/test_third_party_licenses.py
-                ${pkgs.python3}/bin/python3 -I ${./nix}/third-party-licenses.py \
-                  ${cargoVendorDir} ${pkgs.spdx-license-list-data.text}/text \
-                  > "$doc/THIRD-PARTY-LICENSES"
-              '';
-
-              postFixup = ''
-                wrapProgram "$out/bin/socium" \
-                  --prefix PATH : "${
-                    lib.makeBinPath (
-                      [
-                        # Without Perl and Python, which take up most of
-                        # git's closure and nothing here runs.
-                        pkgs.gitMinimal
-                        pkgs.ripgrep
-                      ]
-                      ++ lib.optionals pkgs.stdenv.isLinux [ (sandboxBackend pkgs) ]
-                    )
-                  }" \
-                  --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" \
-                  --set-default NIX_SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-              '';
+              inherit cargoArtifacts;
+              doCheck = false;
             }
           );
+          # The same package without optimization, built only when every test
+          # passes in the Nix sandbox.
+          checked = package (testedArgs // { cargoArtifacts = craneLib.buildDepsOnly testedArgs; });
           deps = cargoArtifacts;
           adrs = adrs pkgs;
         }
@@ -169,32 +184,36 @@
         pkgs:
         let
           lib = pkgs.lib;
+          # What the checks need, and so all that CI downloads.
+          checkPackages = [
+            pkgs.rustc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.ripgrep
+            pkgs.cacert
+            pkgs.openssl
+            pkgs.pkg-config
+          ]
+          ++ lib.optionals pkgs.stdenv.isLinux [
+            (sandboxBackend pkgs)
+            pkgs.util-linux
+            pkgs.xvfb
+            pkgs.python3
+            pkgs.nodejs
+          ];
         in
         {
           default = pkgs.mkShell {
-            packages = [
-              pkgs.rustc
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.rustfmt
+            packages = checkPackages ++ [
               pkgs.rust-analyzer
               pkgs.git
-              pkgs.ripgrep
-              pkgs.cacert
-              pkgs.openssl
-              pkgs.pkg-config
               pkgs.nixfmt
               pkgs.pre-commit
               (adrs pkgs)
-            ]
-            ++ lib.optionals pkgs.stdenv.isLinux [
-              (sandboxBackend pkgs)
-              pkgs.util-linux
-              pkgs.xvfb
-              pkgs.python3
-              pkgs.nodejs
             ];
           };
+          ci = pkgs.mkShell { packages = checkPackages ++ [ pkgs.gitMinimal ]; };
         }
       );
     };

@@ -75,8 +75,8 @@ check | full)
   step added-lines scripts/check-escape-hatches.sh "$base"
   step feature-map scripts/check-feature-map.sh
   if [ "$mode" = full ]; then
-    step nix-build nix build .#default --no-link
-    step evals bash -c 'cargo build --locked && python3 -m unittest evals/test_evals.py'
+    step nix-build nix build .#checked .#default --no-link
+    step evals bash -c 'cargo build --locked && python3 evals/run_tests.py'
   fi
   scripts/verification-checklist.sh "$base" >"$out/checklist.md"
   ;;
