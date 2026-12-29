@@ -98,8 +98,14 @@ pub(super) fn keysym(character: char) -> Option<u32> {
         character if character.is_control() => None,
         // Latin-1 keysyms are the characters; the rest carry a marker.
         ' '..='\u{ff}' => Some(u32::from(character)),
-        character => Some(0x0100_0000 | u32::from(character)),
+        character => Some(unicode_keysym(character)),
     }
+}
+
+/// The keysym that names `character` by its code point, also where it has a
+/// shorter one.
+pub(super) fn unicode_keysym(character: char) -> u32 {
+    0x0100_0000 | u32::from(character)
 }
 
 fn named(name: &str) -> Option<u32> {

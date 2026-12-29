@@ -228,6 +228,8 @@ the model opens, or runs, is allowed for the session with that answer.
 - It can start a graphical program from the workspace to try it. This runs
   outside the sandbox, so it asks every time and shows the whole command. The
   program ends when desktop control does.
+- Text it types arrives as written, also while an input method such as Mozc is
+  on. A single key, such as `a`, goes through the input method like yours.
 - Pasting asks when the clipboard comes from an application you have not
   allowed.
 - OpenAI can ask for your confirmation before a call. Its reason is shown, and
