@@ -371,7 +371,8 @@ impl Desktop {
                     .check()?;
                 Ok(())
             };
-            hear(EventMask::SUBSTRUCTURE_NOTIFY)?;
+            // GTK addresses the first, Qt the second.
+            hear(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY)?;
             let result = self.wait_for_reply(top);
             hear(EventMask::NO_EVENT)?;
             while self.connection.poll_for_event()?.is_some() {}
