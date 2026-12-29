@@ -12,5 +12,5 @@ runs:
       env:
         PACKAGE: ${{ inputs.package }}
       run: |
-        sandbox_backend=$(readlink -f "$(nix develop .#ci --command sh -c 'command -v bwrap')")
+        sandbox_backend=$(readlink -f "$(ci-shell sh -c 'command -v bwrap')")
         python3 -I nix/package_smoke.py "$PACKAGE/bin/socium" "$sandbox_backend"

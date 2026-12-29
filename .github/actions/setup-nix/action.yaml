@@ -1,11 +1,13 @@
 name: Setup Nix
-description: Install Nix
+description: >-
+  Install Nix and `ci-shell`, which runs a command in the flake's `ci` dev
+  shell
 inputs:
   cachix-auth-token:
     description: Cachix authentication token
     required: false
   dev-shell:
-    description: Whether to download the toolchain, the flake's `ci` dev shell
+    description: Whether to set up `ci-shell` and its toolchain
     default: 'true'
 runs:
   using: composite
@@ -29,7 +31,30 @@ runs:
       with:
         name: chansuke
         authToken: ${{ inputs.cachix-auth-token }}
-    - name: Load Nix development environment
+
+    # The toolchain as one download that unpacks quickly, and the shell as a
+    # script, so that a job neither downloads nixpkgs nor evaluates it.
+    - name: Restore the toolchain
+      id: toolchain
+      if: inputs.dev-shell == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/socium-ci-shell
+        key: ci-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup-nix/*') }}
+
+    - name: Set up the shell
       if: inputs.dev-shell == 'true'
       shell: bash
-      run: nix develop .#ci --command true
+      env:
+        FOUND: ${{ steps.toolchain.outputs.cache-hit }}
+      run: |
+        "$GITHUB_ACTION_PATH/ci-shell.sh" "$([[ $FOUND == true ]] && echo restore || echo create)" ~/.cache/socium-ci-shell
+        echo "$HOME/.cache/socium-ci-shell/bin" >>"$GITHUB_PATH"
+
+    # Pull requests only restore, so that they do not fill the cache.
+    - name: Save the toolchain
+      if: inputs.dev-shell == 'true' && github.event_name != 'pull_request' && steps.toolchain.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/socium-ci-shell
+        key: ${{ steps.toolchain.outputs.cache-primary-key }}

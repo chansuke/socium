@@ -5,4 +5,4 @@ runs:
   steps:
     - name: Check formatting
       shell: bash
-      run: nix develop .#ci --command cargo fmt --all --check
+      run: ci-shell cargo fmt --all --check

@@ -73,7 +73,7 @@ jobs:
         run: |
           # Failed runs fail the job, after the table that lists them.
           status=0
-          nix develop .#ci --command python3 bench/run.py \
+          ci-shell python3 bench/run.py \
             --binary base=base/bin/socium --binary head=head/bin/socium \
             --repeat 7 --out bench.json || status=$?
           {

@@ -13,7 +13,7 @@ runs:
       run: |
         if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
            [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) != 0 ]]; then
-          sandbox_backend=$(readlink -f "$(nix develop .#ci --command sh -c 'command -v bwrap')")
+          sandbox_backend=$(readlink -f "$(ci-shell sh -c 'command -v bwrap')")
           case "$sandbox_backend" in
             /nix/store/*-bubblewrap-0.12.0/bin/bwrap) ;;
             *) echo "Unexpected sandbox backend: $sandbox_backend" >&2; exit 1 ;;
