@@ -9,4 +9,4 @@ runs:
       shell: bash
       env:
         RUST_TEST_THREADS: 12
-      run: nix develop .#ci --command cargo test --all-targets --all-features
+      run: ci-shell cargo test --all-targets --all-features

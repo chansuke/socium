@@ -16,7 +16,7 @@ runs:
     - name: Leave out this repository's crates
       if: github.event_name != 'pull_request' && inputs.found != 'true'
       shell: bash
-      run: nix develop .#ci --command cargo clean -p socium-core -p socium-tui
+      run: ci-shell cargo clean -p socium-core -p socium-tui
 
     - name: Save
       if: github.event_name != 'pull_request' && inputs.found != 'true'
