@@ -3,15 +3,17 @@
 //! program in between, so no window can slip under a click.
 use super::{Access, Desktop, DesktopError, Guard, Point, check, coordinates, proceed};
 use crate::computer::Chord;
-use crate::computer::keys::{ALT, CONTROL, SHIFT, SUPER, keysym};
+use crate::computer::keys::{ALT, CONTROL, SHIFT, SUPER, keysym, unicode_keysym};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
+use x11rb::protocol::Event;
 use x11rb::protocol::xinput::{self, ConnectionExt as _, GrabMode22, GrabOwner, GrabType};
 use x11rb::protocol::xproto::{
-    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, GrabMode, GrabStatus,
-    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyButMask, MOTION_NOTIFY_EVENT, ModMask, Window,
+    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeWindowAttributesAux,
+    ClientMessageEvent, ConnectionExt as _, EventMask, GrabMode, GrabStatus, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, KeyButMask, MOTION_NOTIFY_EVENT, ModMask, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 
@@ -19,9 +21,12 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 const MAX_SCROLL_STEPS: u32 = 50;
 /// Programs read the keyboard layout again after a key changes its symbol.
 /// This is long enough for them before the first press, and before the
-/// symbol goes away again.
+/// symbol goes away again once they have handled the keys.
 const LAYOUT_SETTLES: Duration = Duration::from_millis(10);
 const LAYOUT_IS_READ: Duration = Duration::from_millis(50);
+/// How long a busy program may take to handle the keys it was sent.
+const KEYS_ARE_HANDLED: Duration = Duration::from_secs(1);
+const REPLY_CHECK: Duration = Duration::from_millis(2);
 /// Between two steps of a drag, so programs see a movement.
 const DRAG_STEP: Duration = Duration::from_millis(15);
 const DRAG_STEPS: i32 = 12;
@@ -53,6 +58,9 @@ pub(super) struct Held {
     button: Cell<Option<(u8, Point)>>,
     /// Unused keys that were given a symbol.
     borrowed: RefCell<Vec<u8>>,
+    /// How often a program was asked whether it has handled its keys, which
+    /// tells the answers apart.
+    questions: Cell<u32>,
 }
 
 /// The keyboard layout, as programs see it.
@@ -256,20 +264,44 @@ impl Desktop {
 
     /// Types `text` into the focused window, which is checked again for
     /// every character. Characters the layout lacks are given a key for a
-    /// moment.
+    /// moment. With an input method running, so is every character: it
+    /// composes the plain keys, such as `sa` to `さ`, but passes these on.
     pub fn type_text(&self, text: &str, guard: &dyn Guard) -> Result<(), DesktopError> {
+        let composed = self.has_input_method()?;
         let symbols = text
             .replace("\r\n", "\n")
             .chars()
             .map(|character| {
-                keysym(character).ok_or_else(|| {
+                let symbol = keysym(character).ok_or_else(|| {
                     DesktopError::Invalid(format!(
                         "The control character {character:?} cannot be typed"
                     ))
+                })?;
+                Ok(if composed && !character.is_control() {
+                    unicode_keysym(character)
+                } else {
+                    symbol
                 })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, DesktopError>>()?;
         self.or_let_go(self.type_symbols(&symbols, guard))
+    }
+
+    /// Whether an input method, such as fcitx or IBus, has announced itself.
+    /// Whether it is switched on is known only to itself.
+    fn has_input_method(&self) -> Result<bool, DesktopError> {
+        let servers = self
+            .connection
+            .get_property(
+                false,
+                self.root,
+                self.atoms.XIM_SERVERS,
+                AtomEnum::ATOM,
+                0,
+                1,
+            )?
+            .reply()?;
+        Ok(!servers.value.is_empty())
     }
 
     fn type_symbols(&self, symbols: &[u32], guard: &dyn Guard) -> Result<(), DesktopError> {
@@ -319,12 +351,80 @@ impl Desktop {
                     self.with_keys(&shift, || self.with_keys(&[code], || Ok(())))
                 })?;
             }
-            if !borrowed.is_empty() {
-                pause(LAYOUT_IS_READ);
-            }
+            self.wait_for_keys()?;
             rest = later;
         }
         self.return_keys()
+    }
+
+    /// Waits until the focused program has handled the keys it was sent. It
+    /// looks a key's symbol up only then, so a borrowed key returned earlier
+    /// would type nothing.
+    fn wait_for_keys(&self) -> Result<(), DesktopError> {
+        if let Some(top) = self.focused_top_level()? {
+            // Its replies go to the root, where they are heard only now.
+            let hear = |events| -> Result<(), DesktopError> {
+                let events = ChangeWindowAttributesAux::new().event_mask(events);
+                self.connection
+                    .change_window_attributes(self.root, &events)?
+                    .check()?;
+                Ok(())
+            };
+            hear(EventMask::SUBSTRUCTURE_NOTIFY)?;
+            let result = self.wait_for_reply(top);
+            hear(EventMask::NO_EVENT)?;
+            while self.connection.poll_for_event()?.is_some() {}
+            result?;
+        }
+        if !self.held.borrowed.borrow().is_empty() {
+            pause(LAYOUT_IS_READ);
+        }
+        Ok(())
+    }
+
+    /// Asks the program of `top` for a sign of life, as window managers do.
+    /// It answers after the events before the question.
+    fn wait_for_reply(&self, top: Window) -> Result<(), DesktopError> {
+        let window = self.client_window(top).unwrap_or(top);
+        let (protocols, ping) = (self.atoms.WM_PROTOCOLS, self.atoms._NET_WM_PING);
+        let answers = self
+            .connection
+            .get_property(false, window, protocols, AtomEnum::ATOM, 0, 64)?
+            .reply()
+            .is_ok_and(|list| {
+                list.value32()
+                    .is_some_and(|mut atoms| atoms.any(|atom| atom == ping))
+            });
+        if !answers {
+            return Ok(());
+        }
+        let question = self.held.questions.get().wrapping_add(1);
+        self.held.questions.set(question);
+        let message =
+            ClientMessageEvent::new(32, window, protocols, [ping, question, window, 0, 0]);
+        let sent = self
+            .connection
+            .send_event(false, window, EventMask::NO_EVENT, message)?
+            .check();
+        if sent.is_err() {
+            // The keys closed the window.
+            return Ok(());
+        }
+        let end = Instant::now() + KEYS_ARE_HANDLED;
+        while Instant::now() < end {
+            match self.connection.poll_for_event()? {
+                Some(Event::ClientMessage(reply))
+                    if reply.type_ == protocols
+                        && reply.data.as_data32()[..3] == [ping, question, window] =>
+                {
+                    return Ok(());
+                }
+                Some(Event::UnmapNotify(gone)) if gone.window == top => return Ok(()),
+                Some(_) => {}
+                None => pause(REPLY_CHECK),
+            }
+        }
+        Ok(())
     }
 
     /// Presses and releases `chord` `count` times in the focused window.
@@ -338,9 +438,7 @@ impl Desktop {
                     self.with_keys(&codes, || Ok(()))
                 })?;
             }
-            if !self.held.borrowed.borrow().is_empty() {
-                pause(LAYOUT_IS_READ);
-            }
+            self.wait_for_keys()?;
             self.return_keys()
         })())
     }

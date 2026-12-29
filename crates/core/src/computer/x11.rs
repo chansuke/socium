@@ -26,9 +26,12 @@ pub use watch::{UserInput, UserInputWatch};
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         CLIPBOARD,
+        WM_PROTOCOLS,
         WM_STATE,
+        XIM_SERVERS,
         _NET_ACTIVE_WINDOW,
         _NET_SUPPORTING_WM_CHECK,
+        _NET_WM_PING,
     }
 }
 

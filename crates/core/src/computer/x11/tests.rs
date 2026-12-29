@@ -165,7 +165,31 @@ impl TestApp {
     /// Reads keys as a toolkit does, with the layout of the moment each
     /// event is handled, until `end` was typed.
     fn read_text(self, end: char) -> std::thread::JoinHandle<String> {
+        self.read_text_after(Duration::ZERO, end)
+    }
+
+    /// The same for a program that is busy at first. It answers a window
+    /// manager's sign of life, as toolkits do.
+    fn read_text_after(self, busy: Duration, end: char) -> std::thread::JoinHandle<String> {
+        let atom = |name: &[u8]| {
+            let cookie = self.connection.intern_atom(false, name).unwrap();
+            cookie.reply().unwrap().atom
+        };
+        let protocols = atom(b"WM_PROTOCOLS");
+        self.connection
+            .change_property32(
+                PropMode::REPLACE,
+                self.window,
+                protocols,
+                AtomEnum::ATOM,
+                &[atom(b"_NET_WM_PING")],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
         std::thread::spawn(move || {
+            #[expect(clippy::disallowed_methods, reason = "stands for a busy program")]
+            std::thread::sleep(busy);
             let layout = || {
                 let setup = self.connection.setup();
                 let first = setup.min_keycode;
@@ -182,9 +206,31 @@ impl TestApp {
             };
             let mut keys = layout();
             let mut text = String::new();
+            let end_of_patience = Instant::now() + PATIENCE;
             loop {
-                match self.connection.wait_for_event().unwrap() {
+                let Some(event) = self.connection.poll_for_event().unwrap() else {
+                    if Instant::now() > end_of_patience {
+                        return format!("{text} and no end");
+                    }
+                    std::thread::yield_now();
+                    continue;
+                };
+                match event {
                     Event::MappingNotify(_) => keys = layout(),
+                    Event::ClientMessage(mut question) if question.type_ == protocols => {
+                        let root = self.connection.setup().roots[0].root;
+                        question.window = root;
+                        self.connection
+                            .send_event(
+                                false,
+                                root,
+                                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                                question,
+                            )
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                    }
                     Event::KeyPress(key) => {
                         let shift = usize::from(key.state.contains(KeyButMask::SHIFT));
                         let symbol = keys[&key.detail].get(shift).copied().unwrap_or(0);
@@ -501,6 +547,72 @@ fn any_text_arrives_as_written_and_the_layout_is_put_back() {
         desktop.type_text("a\u{1b}b", &full("Editor")),
         Err(DesktopError::Invalid(_))
     ));
+}
+
+#[test]
+fn text_reaches_a_program_that_is_busy_while_it_is_typed() {
+    let server = Server::start();
+    let app = server.app("Editor", rect(0, 0, 100, 100), 0);
+    app.focus();
+    let desktop = server.desktop();
+    // More different characters than the layout has free keys.
+    let text: String = ('ぁ'..='ん').collect();
+    let reader = app.read_text_after(Duration::from_millis(400), '\u{2603}');
+    desktop
+        .type_text(&format!("{text}\u{2603}"), &full("Editor"))
+        .unwrap();
+    assert_eq!(reader.join().unwrap(), text);
+}
+
+#[test]
+fn letters_are_typed_past_an_input_method_that_would_compose_them() {
+    let server = Server::start();
+    let app = server.app("Editor", rect(0, 0, 100, 100), 0);
+    app.focus();
+    let desktop = server.desktop();
+    // As fcitx and IBus announce themselves.
+    let atom = |name: &[u8]| {
+        let cookie = app.connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    app.connection
+        .change_property32(
+            PropMode::REPLACE,
+            desktop.root,
+            atom(b"XIM_SERVERS"),
+            x11rb::protocol::xproto::AtomEnum::ATOM,
+            &[atom(b"@server=fcitx")],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    let plain = desktop.layout().unwrap().key(u32::from('a')).unwrap().0;
+
+    let pressed = || -> Vec<u8> {
+        app.events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::KeyPress(key) => Some(key.detail),
+                _ => None,
+            })
+            .collect()
+    };
+    desktop.type_text("a", &full("Editor")).unwrap();
+    let typed = pressed();
+    assert_eq!(typed.len(), 1);
+    assert_ne!(typed[0], plain, "an input method composes the plain key");
+    // A key by name is what the user would press.
+    desktop
+        .press(&Chord::parse("a").unwrap(), 1, &full("Editor"))
+        .unwrap();
+    assert_eq!(pressed(), [plain]);
+
+    let text = "Sato 京都 é\n\tsecond floor";
+    let reader = app.read_text('\u{2603}');
+    desktop
+        .type_text(&format!("{text}\u{2603}"), &full("Editor"))
+        .unwrap();
+    assert_eq!(reader.join().unwrap(), text);
 }
 
 #[test]
