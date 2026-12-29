@@ -167,7 +167,21 @@
           );
           # The same package without optimization, built only when every test
           # passes in the Nix sandbox.
-          checked = package (testedArgs // { cargoArtifacts = craneLib.buildDepsOnly testedArgs; });
+          checked = package (
+            testedArgs
+            // {
+              cargoArtifacts = craneLib.buildDepsOnly testedArgs;
+              # Compile once: this package holds the binary that the tests run.
+              # A build apart from them has other features of the dependencies;
+              # the evaluation job and `default` are built that way. Crane
+              # installs what the log lists, here without the examples.
+              buildPhaseCargoCommand = ''
+                cargoWithProfile test --no-run --locked --message-format json-render-diagnostics >cargo-test.json
+                cargoBuildLog=$(mktemp cargoBuildLogXXXX.json)
+                grep -v '"kind":\["example"\]' cargo-test.json >"$cargoBuildLog"
+              '';
+            }
+          );
           deps = cargoArtifacts;
           adrs = adrs pkgs;
         }
