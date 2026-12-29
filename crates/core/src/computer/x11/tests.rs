@@ -19,6 +19,9 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::wrapper::ConnectionExt as _;
 
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How toolkits address their sign of life at the root window.
+const GTK_ANSWERS: EventMask = EventMask::SUBSTRUCTURE_NOTIFY;
+const QT_ANSWERS: EventMask = EventMask::STRUCTURE_NOTIFY;
 
 /// An X server without a screen, ended when dropped.
 pub(crate) struct Server {
@@ -165,12 +168,17 @@ impl TestApp {
     /// Reads keys as a toolkit does, with the layout of the moment each
     /// event is handled, until `end` was typed.
     fn read_text(self, end: char) -> std::thread::JoinHandle<String> {
-        self.read_text_after(Duration::ZERO, end)
+        self.read_text_after(Duration::ZERO, GTK_ANSWERS, end)
     }
 
     /// The same for a program that is busy at first. It answers a window
-    /// manager's sign of life, as toolkits do.
-    fn read_text_after(self, busy: Duration, end: char) -> std::thread::JoinHandle<String> {
+    /// manager's question for a sign of life to those who hear `answers`.
+    fn read_text_after(
+        self,
+        busy: Duration,
+        answers: EventMask,
+        end: char,
+    ) -> std::thread::JoinHandle<String> {
         let atom = |name: &[u8]| {
             let cookie = self.connection.intern_atom(false, name).unwrap();
             cookie.reply().unwrap().atom
@@ -221,12 +229,7 @@ impl TestApp {
                         let root = self.connection.setup().roots[0].root;
                         question.window = root;
                         self.connection
-                            .send_event(
-                                false,
-                                root,
-                                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
-                                question,
-                            )
+                            .send_event(false, root, answers, question)
                             .unwrap()
                             .check()
                             .unwrap();
@@ -557,11 +560,28 @@ fn text_reaches_a_program_that_is_busy_while_it_is_typed() {
     let desktop = server.desktop();
     // More different characters than the layout has free keys.
     let text: String = ('ぁ'..='ん').collect();
-    let reader = app.read_text_after(Duration::from_millis(400), '\u{2603}');
+    let reader = app.read_text_after(Duration::from_millis(400), GTK_ANSWERS, '\u{2603}');
     desktop
         .type_text(&format!("{text}\u{2603}"), &full("Editor"))
         .unwrap();
     assert_eq!(reader.join().unwrap(), text);
+}
+
+#[test]
+fn typing_goes_on_as_soon_as_the_program_has_answered() {
+    for answers in [GTK_ANSWERS, QT_ANSWERS] {
+        let server = Server::start();
+        let app = server.app("Editor", rect(0, 0, 100, 100), 0);
+        app.focus();
+        let desktop = server.desktop();
+        let reader = app.read_text_after(Duration::ZERO, answers, '\u{2603}');
+        let start = Instant::now();
+        desktop.type_text("é", &full("Editor")).unwrap();
+        // An answer that is not heard takes a second.
+        assert!(start.elapsed() < Duration::from_secs(1), "{answers:?}");
+        desktop.type_text("\u{2603}", &full("Editor")).unwrap();
+        assert_eq!(reader.join().unwrap(), "é");
+    }
 }
 
 #[test]
