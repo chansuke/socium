@@ -361,7 +361,8 @@ impl Desktop {
     /// looks a key's symbol up only then, so a borrowed key returned earlier
     /// would type nothing.
     fn wait_for_keys(&self) -> Result<(), DesktopError> {
-        if let Some(top) = self.focused_top_level()? {
+        // An error means that the keys closed the window while it was looked up.
+        if let Ok(Some(top)) = self.focused_top_level() {
             // Its replies go to the root, where they are heard only now.
             let hear = |events| -> Result<(), DesktopError> {
                 let events = ChangeWindowAttributesAux::new().event_mask(events);
