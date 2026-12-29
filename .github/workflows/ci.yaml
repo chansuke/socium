@@ -144,20 +144,29 @@ jobs:
       - name: Setup Nix
         uses: ./.github/actions/setup-nix
 
+      # Not those of the tests, whose own dependencies turn on more features
+      # of the shared ones.
       - name: Restore compiled dependencies
+        id: cache
         uses: ./.github/actions/cargo-cache
         with:
-          name: test
+          name: build
 
       - name: Permit sandbox backend user namespaces
         uses: ./.github/actions/permit-sandbox-backend
 
       - name: Check the evaluation with a mock model
-        run: nix develop .#ci --command bash -c 'cargo build && python3 evals/run_tests.py'
+        run: ci-shell bash -c 'cargo build && python3 evals/run_tests.py'
 
       - name: Remove CI sandbox backend profile
         if: always()
         uses: ./.github/actions/remove-sandbox-permission
+
+      - name: Save compiled dependencies
+        uses: ./.github/actions/save-cargo-cache
+        with:
+          key: ${{ steps.cache.outputs.key }}
+          found: ${{ steps.cache.outputs.found }}
 
   # The package is built and tested here without the release profile, whose
   # link-time optimization takes most of a build. The Benchmark workflow
