@@ -19,6 +19,9 @@ const MAX_SECONDS: f64 = 300.0;
 const MAX_PATH: usize = 200;
 /// How long the screen may keep changing before it is shown anyway.
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long it must stay the same to count as done: a program may draw what
+/// an action did only after a moment.
+const QUIET: Duration = Duration::from_millis(400);
 
 /// Fields as Anthropic's computer tools name them, so a model that knows
 /// those writes the same.
@@ -494,10 +497,14 @@ fn settled(turn: &Turn<'_>, state: &State) -> Result<(String, Frame), ToolError>
     let capture = || state.desktop.capture(screen.area, turn).map_err(message);
     let start = Instant::now();
     let mut frame = capture()?;
+    let mut changed = Instant::now();
     loop {
         turn.session.interrupts.pause(TICK);
         let next = capture()?;
-        if next.pixels == frame.pixels || start.elapsed() >= SETTLE {
+        if next.pixels != frame.pixels {
+            changed = Instant::now();
+        }
+        if changed.elapsed() >= QUIET || start.elapsed() >= SETTLE {
             return Ok((name, next));
         }
         frame = next;

@@ -4,8 +4,9 @@ use super::*;
 use crate::computer::x11::tests::{Server, TestApp, rect};
 use crate::control::ApprovalAnswer::{self, AllowForSession, AllowOnce, Deny};
 use std::process::{Command, Stdio};
+use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _};
 
 struct Session {
     server: Server,
@@ -225,6 +226,45 @@ fn a_locked_screen_is_neither_seen_nor_operated() {
     let (result, _) = session.act(json!([click(50, 50)]), AllowOnce);
     result.unwrap();
     assert_eq!(app.buttons().len(), 2);
+}
+
+#[test]
+fn a_picture_waits_for_a_program_that_draws_late() {
+    let session = Session::start(ComputerSettings::default());
+    let app = session
+        .server
+        .app("Editor", rect(0, 0, 100, 100), 0x00ff_0000);
+    let drawing = std::thread::spawn(move || {
+        while !matches!(
+            app.connection.wait_for_event().unwrap(),
+            Event::ButtonPress(_)
+        ) {}
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stands for a program that is slow to draw"
+        )]
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let blue = ChangeWindowAttributesAux::new().background_pixel(0x0000_00ff);
+        app.connection
+            .change_window_attributes(app.window, &blue)
+            .unwrap();
+        app.connection
+            .clear_area(false, app.window, 0, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        app
+    });
+    let (result, _) = session.act(json!([click(50, 50)]), AllowOnce);
+    let _app = drawing.join().unwrap();
+    let result = result.unwrap();
+    let [seen] = result.images() else {
+        panic!("one screenshot")
+    };
+    let files = crate::images::ImageFiles::new(ImageStore::new(session.dir.path().join("images")));
+    let seen = files.read(&seen.file, false).unwrap().bytes;
+    let seen = image::load_from_memory(&seen).unwrap().into_rgb8();
+    assert_eq!(seen.get_pixel(50, 50).0, [0, 0, 255]);
 }
 
 #[test]
