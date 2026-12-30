@@ -48,15 +48,17 @@ export interface BridgeOptions {
   generation: number;
   /** Lets the model use the host's desktop. No client can turn this on. */
   computer?: boolean;
+  /** Lets the model use websites, asking for each. No client can turn this on. */
+  browser?: boolean;
 }
 
 /** Each may take megabytes, so a client cannot ask for any number at once. */
 const maxWaitingImages = 32;
 
-export function createBridge(binary: string, workspace: string, { generation, computer = false }: BridgeOptions) {
+export function createBridge(binary: string, workspace: string, { generation, computer = false, browser = false }: BridgeOptions) {
   const env = { ...process.env };
   delete env.SOCIUM_CLIENT_TOKEN;
-  const worker = spawn(binary, ["--client-bridge", ...(computer ? ["--computer"] : [])], {
+  const worker = spawn(binary, ["--client-bridge", ...(computer ? ["--computer"] : []), ...(browser ? ["--browser"] : [])], {
     cwd: workspace,
     env,
     stdio: ["pipe", "pipe", "inherit"],

@@ -38,15 +38,19 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 });
 `;
 
-test("only the gateway's own option starts the worker with the desktop", { timeout: 10_000 }, async (context) => {
+test("only the gateway's own options start the worker with the desktop or the web", { timeout: 10_000 }, async (context) => {
   const directory = mkdtempSync(join(tmpdir(), "socium-bridge-"));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
   const binary = join(directory, "socium");
   // Names its arguments as the session's title.
   writeFileSync(binary, worker.replace("title: null", "title: process.argv.slice(2).join(' ')"));
   chmodSync(binary, 0o755);
-  for (const [computer, title] of [[undefined, "--client-bridge"], [true, "--client-bridge --computer"]] as const) {
-    const bridge = createBridge(binary, directory, { generation: 1, computer });
+  for (const [options, title] of [
+    [{}, "--client-bridge"],
+    [{ computer: true }, "--client-bridge --computer"],
+    [{ browser: true }, "--client-bridge --browser"],
+  ] as const) {
+    const bridge = createBridge(binary, directory, { generation: 1, ...options });
     context.after(() => bridge.close());
     const state = await new Promise<WorkspaceState | null>((resolve) => {
       bridge.subscribe(resolve);
