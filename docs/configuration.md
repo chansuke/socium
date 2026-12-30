@@ -573,6 +573,23 @@ name or ID in the desktop's menu, whatever the case.
   what a window calls itself counts too, and `deny_apps` wins over
   `allow_apps`.
 
+## Browser
+
+```toml
+[browser]
+enabled = true
+program = "/usr/bin/chromium"
+```
+
+`enabled` offers the model the `browser` and `browser_files` tools, which open
+the web pages it makes in the workspace. They need Google Chrome or Chromium on
+the host. `program` is its absolute path; without it, Socium looks for one on
+`PATH`, leaving out directories in the workspace. See
+[trying web pages](usage.md#trying-web-pages).
+
+A subagent type gets the browser only when its `tools` name `browser` and
+`browser_files`. It then has a Chrome of its own.
+
 ## Subagent types
 
 Define your own subagent types in `~/.config/socium/agents/*.md` (or

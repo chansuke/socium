@@ -185,6 +185,7 @@ where
             mcp: None,
             images: None,
             desktop: None,
+            browser: None,
         },
         on_progress,
         &mut |_| Ok(()),
@@ -515,6 +516,7 @@ mod tests {
                 mcp: Some(registry),
                 images: None,
                 desktop: None,
+                browser: None,
             },
             &mut |event| on_progress(event),
             &mut |authorization| {

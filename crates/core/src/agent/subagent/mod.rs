@@ -99,6 +99,9 @@ pub(crate) fn run_subagent<'a>(
                 if let Some(registry) = ctx.mcp {
                     tools.extend(registry.definitions().iter().cloned());
                 }
+                if ctx.browser.is_some() {
+                    tools.extend(crate::browser::tool_definitions());
+                }
                 model_tools = tools;
                 // Its compaction model when that one can run, else itself,
                 // as for the main agent.
@@ -131,6 +134,15 @@ pub(crate) fn run_subagent<'a>(
             })
             .cloned()
             .collect::<Vec<_>>();
+        // Its own, so it does not move the pages of the main agent.
+        let browser = ctx
+            .browser
+            .filter(|_| {
+                tools
+                    .iter()
+                    .any(|tool| crate::browser::is_browser_tool(tool.name()))
+            })
+            .map(|browser| std::sync::Arc::new(browser.separate()));
         let system = format!(
             "{SUBAGENT_FRAMING}\n\n{}{}",
             kind.instructions, ctx.project_instructions
@@ -139,6 +151,7 @@ pub(crate) fn run_subagent<'a>(
             system: &system,
             tools: &tools,
             desktop: None,
+            browser: browser.as_ref(),
             ..child
         };
         let (root, session) = (ctx.workspace_root, ctx.session_id);
@@ -842,6 +855,49 @@ mod tests {
         expected.retain(|name| !MAIN_AGENT_TOOLS.contains(&name.as_str()));
         assert_eq!(tool_names(&requests[1]), expected);
         assert_eq!(mcp_names(&requests[4]), Vec::<String>::new());
+    }
+
+    /// ADR 27: only a type that names the browser tools gets them, and it
+    /// chooses its own directory without moving the main agent's pages.
+    #[tokio::test]
+    async fn the_browser_goes_only_to_a_type_that_names_it() {
+        let workspace = make_temp_dir("subagent_browser");
+        std::fs::create_dir(workspace.path().join("dist")).unwrap();
+        let (mut service, requests) = scripted(
+            workspace.path(),
+            vec![
+                delegate("worker"),
+                text("Nothing to do."),
+                text("Done."),
+                delegate("tester"),
+                calls(&[("site-1", "browser_files", json!({"directory": "dist"}))]),
+                text("Chosen."),
+                text("Done."),
+            ],
+        );
+        with_fake_mcp(
+            &mut service,
+            &[],
+            vec![user_type(
+                "tester",
+                &["read_file", "browser", "browser_files"],
+            )],
+        );
+        let (settings, _) = crate::Settings::from_toml("[browser]\nenabled = true", None).unwrap();
+        service.install_settings(settings);
+
+        service.submit("Fix it".into()).await.unwrap();
+        service.submit("Try it".into()).await.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        let has_browser = |request: &Value| tool_names(request).contains(&"browser".to_string());
+        assert!(has_browser(&requests[0]) && !has_browser(&requests[1]));
+        assert_eq!(
+            tool_names(&requests[4]),
+            ["read_file", "browser", "browser_files"]
+        );
+        let result = last_results(&requests[5])[0]["content"].to_string();
+        assert!(result.contains("shows dist"), "{result}");
     }
 
     #[tokio::test]

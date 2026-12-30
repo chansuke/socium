@@ -206,6 +206,26 @@ See [ADR 8](adr/0008-agentツールで独立した文脈のサブエージェン
 See the [reliability and recovery guide](daily-reliability.md) for storage
 limits, editing guarantees, migration, and recovery procedures.
 
+## Trying web pages
+
+With `enabled = true` under `[browser]` in `config.toml`, the model can open the
+web pages it makes, read them, click and type in them, and take screenshots. It
+does so without asking, in a Chrome that you do not see.
+
+- The model names a directory of the workspace, such as `dist`, and opens it at
+  `http://workspace.localhost/`. No server runs and no port is open. Files that
+  match `approval.sensitive`, and `.git` and `.socium`, are not served.
+- The pages have no network. A page that loads a font or library from another
+  host, or calls an API there, does not get it, and the model is told what was
+  refused.
+- This Chrome has none of your logins, history or extensions. Its profile is new
+  each time and removed when Socium exits.
+- The model reads a page as text, so any model can use it. Screenshots go only to
+  a model with the `vision` feature, and are kept in the session's directory
+  under `.socium/`.
+
+It opens no other site, and no development server on `localhost`.
+
 ## Desktop control
 
 With `enabled = true` under `[computer]` in `config.toml`, `/computer` lets the

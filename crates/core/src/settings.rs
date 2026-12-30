@@ -95,6 +95,8 @@ pub struct Settings {
     /// `[computer]`: lets the user turn desktop control on for a session;
     /// `None` unless enabled.
     pub(crate) computer: Option<ComputerSettings>,
+    /// `[browser]`: offers the browser tools; `None` unless enabled.
+    pub(crate) browser: Option<BrowserSettings>,
     /// `[mcp.servers.<name>]`: MCP servers Socium starts on the host or
     /// connects to, in name order, the disabled ones left out.
     pub(crate) mcp_servers: Vec<McpServerSettings>,
@@ -119,6 +121,13 @@ pub(crate) struct ComputerSettings {
     pub(crate) allow_apps: Vec<String>,
     /// Refused without asking.
     pub(crate) deny_apps: Vec<String>,
+}
+
+/// `[browser]` in config.toml (ADR 27).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BrowserSettings {
+    /// Chrome or Chromium; looked for on `PATH` when not given.
+    pub(crate) program: Option<PathBuf>,
 }
 
 /// One `[mcp.servers.<name>]` table (ADR 29, ADR 30).
@@ -554,7 +563,17 @@ struct RawFile {
     #[serde(default)]
     computer: RawComputer,
     #[serde(default)]
+    browser: RawBrowser,
+    #[serde(default)]
     mcp: RawMcp,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawBrowser {
+    #[serde(default)]
+    enabled: bool,
+    program: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Default)]
@@ -944,6 +963,17 @@ impl Settings {
             allow_apps: raw.computer.allow_apps,
             deny_apps: raw.computer.deny_apps,
         });
+        if let Some(program) = &raw.browser.program
+            && !program.is_absolute()
+        {
+            return Err(format!(
+                "browser.program must be an absolute path, not '{}'",
+                program.display()
+            ));
+        }
+        let browser = raw.browser.enabled.then_some(BrowserSettings {
+            program: raw.browser.program,
+        });
         let mut mcp_servers = Vec::new();
         let mut mcp_disabled = Vec::new();
         for (name, server) in raw.mcp.servers {
@@ -961,6 +991,7 @@ impl Settings {
                 memory: raw.memory.enabled,
                 session_summaries: raw.memory.session_summaries,
                 computer,
+                browser,
                 mcp_servers,
                 mcp_disabled,
                 source: None,
@@ -1010,6 +1041,12 @@ impl Settings {
                 ));
             }
             lines.push(line);
+        }
+        if self.browser.is_some() {
+            lines.push(
+                "browser.enabled = true: the model opens and operates pages of the workspace in a Chrome without network, on the host, without asking"
+                    .into(),
+            );
         }
         for server in &self.mcp_servers {
             lines.push(match &server.transport {
@@ -1755,6 +1792,22 @@ mod tests {
         assert!(on.summary()[0].contains("without asking: gedit"));
         let err = Settings::from_toml("[computer]\ndeny_apps = [\" \"]", None).unwrap_err();
         assert!(err.contains("deny_apps"), "{err}");
+    }
+
+    #[test]
+    fn the_browser_is_off_unless_turned_on_and_its_program_has_a_full_path() {
+        let (off, _) = Settings::from_toml("[browser]", None).unwrap();
+        assert!(off.browser.is_none() && off.summary().is_empty());
+        let (on, _) =
+            Settings::from_toml("[browser]\nenabled = true\nprogram = \"/opt/chrome\"", None)
+                .unwrap();
+        assert_eq!(
+            on.browser.as_ref().unwrap().program.as_deref(),
+            Some(Path::new("/opt/chrome"))
+        );
+        assert!(on.summary()[0].contains("without asking"));
+        let err = Settings::from_toml("[browser]\nprogram = \"chrome\"", None).unwrap_err();
+        assert!(err.contains("absolute path"), "{err}");
     }
 
     #[test]

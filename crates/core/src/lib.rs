@@ -6,6 +6,8 @@ mod access;
 pub mod activity;
 mod activity_log;
 mod approval;
+mod browser;
+mod chrome;
 pub mod computer;
 mod control;
 mod desktop;
@@ -326,6 +328,8 @@ pub struct AgentService {
     mcp_warnings: Vec<String>,
     /// Desktop control, while the user has it on.
     desktop: Option<Arc<desktop::DesktopControl>>,
+    /// The browser tools, when the settings enable them.
+    browser: Option<Arc<browser::BrowserControl>>,
     verify_before_stop: bool,
 }
 
@@ -606,6 +610,7 @@ impl AgentService {
             mcp: McpStartup::Ready(None),
             mcp_warnings: Vec::new(),
             desktop: None,
+            browser: None,
             verify_before_stop: true,
         };
         service.context_window_override = service.limit_override("CONTEXT_WINDOW_TOKENS");
@@ -699,6 +704,13 @@ impl AgentService {
         // Servers of earlier settings are stopped when replaced.
         self.mcp_warnings.clear();
         self.mcp = McpStartup::start(&settings, &self.workspace_root, self.env.clone());
+        self.browser = settings.browser.as_ref().map(|browser| {
+            Arc::new(browser::BrowserControl::new(
+                browser,
+                &self.workspace_root,
+                self.env.as_ref(),
+            ))
+        });
         self.settings = Arc::new(settings);
         self.apply_model_limits();
         self.refresh_system_prompt();
@@ -1113,6 +1125,9 @@ impl AgentService {
         }
         if self.desktop.is_some() && self.active_model.features.vision {
             self.tools.extend(desktop::tool_definitions());
+        }
+        if self.browser.is_some() {
+            self.tools.extend(browser::tool_definitions());
         }
     }
 
@@ -2046,6 +2061,7 @@ impl AgentService {
                 web_search: self.web_search.as_ref(),
                 mcp: self.mcp.registry(),
                 desktop: self.desktop.as_ref(),
+                browser: self.browser.as_ref(),
                 vision: self.active_model.features.vision,
                 verify_before_stop: self.verify_before_stop,
             };

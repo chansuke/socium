@@ -24,6 +24,8 @@ pub(crate) struct ToolCall<'a> {
     pub(crate) images: Option<&'a crate::images::ImageStore>,
     /// Desktop control, when the user turned it on.
     pub(crate) desktop: Option<&'a std::sync::Arc<crate::desktop::DesktopControl>>,
+    /// The browser tools, when the settings enable them.
+    pub(crate) browser: Option<&'a std::sync::Arc<crate::browser::BrowserControl>>,
 }
 
 /// Most images of one result that the model is shown.
@@ -73,6 +75,7 @@ where
         mcp,
         images,
         desktop,
+        browser,
     } = call;
     on_progress(AgentProgress::ToolCallStarted {
         name: name.to_string(),
@@ -98,6 +101,24 @@ where
                 images,
             };
             return desktop.run(name, call, on_progress);
+        }
+        if crate::browser::is_browser_tool(name) {
+            let browser = browser.ok_or_else(|| ToolError::UnsupportedTool(name.into()))?;
+            // Its pages come from the workspace and reach nothing else, so
+            // no call asks (ADR 27).
+            before_execute(crate::constants::ALLOWED_BY_POLICY).map_err(|e| {
+                format!("Could not persist execution intent; tool was not started: {e}")
+            })?;
+            return browser.run(
+                name,
+                crate::browser::BrowserCall {
+                    workspace_root,
+                    input,
+                    control,
+                    images,
+                    sensitive: &settings.approval.sensitive,
+                },
+            );
         }
         let granted = |grant: &crate::access::Grant| control.is_granted(grant);
         let mcp_target = mcp.and_then(|registry| registry.target(name));
@@ -245,13 +266,14 @@ pub(crate) async fn run_tool_call_on_blocking_thread(
         call.name.to_string(),
         call.input.clone(),
     );
-    let (control, settings, edit_origin, mcp, images, desktop) = (
+    let (control, settings, edit_origin, mcp, images, desktop, browser) = (
         call.control.clone(),
         call.settings.clone(),
         call.edit_origin.cloned(),
         call.mcp.cloned(),
         call.images.cloned(),
         call.desktop.cloned(),
+        call.browser.cloned(),
     );
     let call = tokio::task::spawn_blocking(move || {
         let stopped = || std::io::Error::other("the turn stopped waiting for this call");
@@ -267,6 +289,7 @@ pub(crate) async fn run_tool_call_on_blocking_thread(
                 mcp: mcp.as_ref(),
                 images: images.as_ref(),
                 desktop: desktop.as_ref(),
+                browser: browser.as_ref(),
             },
             &mut |event| {
                 let _ = relay.send(Relayed::Progress(event));

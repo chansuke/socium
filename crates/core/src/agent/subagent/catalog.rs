@@ -59,7 +59,8 @@ pub(crate) enum ToolSet {
     /// `READ_ONLY_TOOLS`; no MCP tool, not even a sandboxed server's, so
     /// servers the user adds do not widen the default.
     ReadOnly,
-    /// Every tool, MCP tools included.
+    /// Every tool, MCP tools included, except the browser's: a type has to
+    /// name those (ADR 27).
     AllButAgent,
     /// Tool names as the definition lists them, where `mcp__<server>__*`
     /// stands for every tool of that server.
@@ -70,7 +71,9 @@ impl ToolSet {
     pub(crate) fn allows(&self, tool: &str) -> bool {
         match self {
             Self::ReadOnly => READ_ONLY_TOOLS.contains(&tool),
-            Self::AllButAgent => !MAIN_AGENT_TOOLS.contains(&tool),
+            Self::AllButAgent => {
+                !MAIN_AGENT_TOOLS.contains(&tool) && !crate::browser::is_browser_tool(tool)
+            }
             Self::Only(tools) => tools.iter().any(|name| match name.strip_suffix('*') {
                 Some(server_prefix) => {
                     crate::mcp::is_mcp_tool(tool) && tool.starts_with(server_prefix)
@@ -323,7 +326,10 @@ pub(crate) fn parse_definition(text: &str) -> Result<Definition, String> {
                     // The servers connect after this, so only the form is
                     // checked; a tool no server offers is left out at run time.
                     check_mcp_tool(&tool)?;
-                } else if !known.iter().any(|known| known.name() == tool) {
+                } else if !known.iter().any(|known| known.name() == tool)
+                    // Left out at run time unless the settings enable them.
+                    && !crate::browser::is_browser_tool(&tool)
+                {
                     return Err(format!("unknown tool '{tool}'"));
                 }
                 if !chosen.contains(&tool) {

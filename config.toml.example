@@ -94,6 +94,15 @@ enabled = false
 allow_apps = []
 deny_apps = []
 
+[browser]
+# Offers the model a Chrome of its own, on the host, to open, read and operate
+# the web pages it makes in the workspace, without asking. The pages have no
+# network, and the browser has none of your logins. Off unless set to true.
+enabled = false
+# Google Chrome or Chromium, by its absolute path. Looked for on PATH when
+# left out.
+# program = "/usr/bin/google-chrome-stable"
+
 # MCP servers whose tools the model may call. A table has either `command`,
 # a local server started over stdio when Socium starts, or `url`, a remote
 # server reached over Streamable HTTP. A local server runs on the host,
