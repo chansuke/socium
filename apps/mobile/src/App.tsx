@@ -2,7 +2,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  ActivityIndicator, FlatList, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView,
+  ActivityIndicator, FlatList, Keyboard, KeyboardAvoidingView, Linking, Pressable, ScrollView,
   Text, TextInput, View,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
@@ -54,7 +54,8 @@ export function App() {
     <SafeAreaProvider>
       <StatusBar style="light" />
       <SafeAreaView style={styles.screen}>
-        <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        {/* On Android too: an edge-to-edge window does not shrink for the keyboard. */}
+        <KeyboardAvoidingView style={styles.flex} behavior="padding">
           {storageProblem && (
             <View style={[styles.banner, styles.bannerError]} accessibilityRole="alert">
               <Text style={[styles.bannerTitle, styles.flex]}>{storageProblem.message}</Text>

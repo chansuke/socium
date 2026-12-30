@@ -8,9 +8,10 @@ appId: com.chansuke.socium
 - inputText: "http://socium.example.com"
 - tapOn: "Access token"
 - inputText: "not-a-real-token"
-- hideKeyboard
+# The keyboard stays open: it must not cover the button.
 - tapOn: "Connect"
 - assertVisible: "Enter an HTTPS host URL, such as https://socium.example.com."
+- hideKeyboard
 - tapOn: "Back"
 - assertNotVisible: "Enter an HTTPS host URL, such as https://socium.example.com."
 - assertVisible: "Scan QR code"
