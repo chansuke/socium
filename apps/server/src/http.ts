@@ -232,6 +232,9 @@ export function createHttpServer(
   }
 
   return new GatewayServer({ headersTimeout: Math.min(5000, requestTimeout), requestTimeout, connectionsCheckingInterval }, async (request, response) => {
+    // The browser the model operates shows nothing that has this header
+    // (`GATEWAY_HEADER` in crates/core/src/browser/reach.rs).
+    response.setHeader("Socium-Gateway", "1");
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
