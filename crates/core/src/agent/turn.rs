@@ -71,6 +71,8 @@ pub(crate) struct TurnContext<'a> {
     pub(crate) mcp: Option<&'a std::sync::Arc<crate::mcp::McpRegistry>>,
     /// Desktop control, which only the main agent has.
     pub(crate) desktop: Option<&'a std::sync::Arc<crate::desktop::DesktopControl>>,
+    /// The browser tools, which only the main agent has.
+    pub(crate) browser: Option<&'a std::sync::Arc<crate::browser::BrowserControl>>,
     /// Whether the model reads images: the `vision` feature.
     pub(crate) vision: bool,
     /// Whether the main agent is nudged once before stopping with unverified
@@ -800,6 +802,7 @@ where
                         mcp: ctx.mcp,
                         images: images.as_ref(),
                         desktop: ctx.desktop,
+                        browser: ctx.browser,
                     },
                     &mut tool_progress,
                     &mut |authorization| {
@@ -1168,6 +1171,7 @@ mod tests {
             web_search: None,
             mcp: None,
             desktop: None,
+            browser: None,
             vision: false,
             verify_before_stop: true,
         };

@@ -532,6 +532,7 @@ fn failed_execution_intent_after_approval_has_no_side_effects() {
             mcp: None,
             images: None,
             desktop: None,
+            browser: None,
         },
         &mut |e| {
             if let AgentProgress::ApprovalRequested { request_id, .. } = e {
@@ -1109,6 +1110,7 @@ fn run_with_settings(
             mcp: None,
             images: None,
             desktop: None,
+            browser: None,
         },
         &mut |event| on_progress(event),
         &mut |_| Ok(()),

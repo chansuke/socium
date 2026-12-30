@@ -376,11 +376,14 @@ pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
     if tool == crate::constants::PLAN_TOOL_NAME {
         return crate::plan::summarize_update(input);
     }
-    if tool == "computer" {
+    if tool == "browser_files" {
+        return one_line(input["directory"].as_str().unwrap_or_default());
+    }
+    if let "computer" | "browser" = tool {
         let actions = input["actions"].as_array().into_iter().flatten();
         let steps = actions.map(|action| {
             let name = action["action"].as_str().unwrap_or_default();
-            match action["text"].as_str() {
+            match action["text"].as_str().or_else(|| action["url"].as_str()) {
                 Some(text) => format!("{name} {text:?}"),
                 None => name.to_string(),
             }
@@ -761,6 +764,20 @@ mod tests {
                 ]})
             ),
             "left_click, type \"hi\""
+        );
+        assert_eq!(
+            summarize_tool_input(
+                "browser",
+                &json!({"actions": [
+                    {"action": "navigate", "url": "http://workspace.localhost/"},
+                    {"action": "read_page"},
+                ]})
+            ),
+            "navigate \"http://workspace.localhost/\", read_page"
+        );
+        assert_eq!(
+            summarize_tool_input("browser_files", &json!({"directory": "dist"})),
+            "dist"
         );
         assert_eq!(
             summarize_tool_input(

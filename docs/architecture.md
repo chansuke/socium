@@ -15,7 +15,7 @@ Test code is not checked.
 
 | Layer | Modules | What they hold |
 |---|---|---|
-| 0 | `computer`, `constants`, `host`, `tool_error` | The X11 desktop: its picture with other applications painted over, and input checked against its receiver; fixed values, the process environment and host paths, the tool error type |
+| 0 | `chrome`, `computer`, `constants`, `host`, `tool_error` | A Chrome process and the DevTools protocol over its pipes; the X11 desktop: its picture with other applications painted over, and input checked against its receiver; fixed values, the process environment and host paths, the tool error type |
 | 1 | `conversation`, `models` | Messages, content blocks, tool definitions and requests; the model registry and prices |
 | 2 | `state`, `providers` | Files under `.socium/`, written atomically and under a lock; the wire formats and streams of each provider |
 | 3 | `plan`, `settings`, `error`, `images` | The agent's plan; `config.toml`; the agent error; images in tool results, checked, scaled, and kept in a session's files |
@@ -24,7 +24,7 @@ Test code is not checked.
 | 6 | `progress` | `AgentProgress`, what a running turn reports to the UI |
 | 7 | `control` | `TaskControl`: cancellation, approvals waiting for an answer, steering |
 | 8 | `process`, `mcp` | Running a command in the sandbox with bounded output; MCP servers, their tools, and OAuth tokens |
-| 9 | `tools`, `desktop` | The built-in tools and the tool list a model is offered; desktop control for a session: its two tools, which applications are allowed, and when to stop |
+| 9 | `tools`, `desktop`, `browser` | The built-in tools and the tool list a model is offered; desktop control for a session: its two tools, which applications are allowed, and when to stop; the browser tools: the workspace files a page is given, reading a page, and acting on it |
 | 10 | `approval`, `instructions` | Whether a call runs, asks, or is refused; nested instruction files, which tools read |
 | 11 | `dispatch`, `session` | Running one tool call through the gate; saved sessions |
 | 12 | `agent`, `model_import` | Turns, context, compaction, and subagents; `models.d` files written from the models.dev catalog |
