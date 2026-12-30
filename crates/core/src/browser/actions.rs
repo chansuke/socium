@@ -482,10 +482,22 @@ impl Driver<'_> {
             .into());
         }
         let result = self.send(Some(session), "Page.navigate", json!({"url": url}))?;
-        match result["errorText"].as_str().filter(|text| !text.is_empty()) {
-            Some(reason) => Err(format!("{url} did not open: {reason}").into()),
-            None => Ok(()),
+        if let Some(reason) = result["errorText"].as_str().filter(|text| !text.is_empty()) {
+            return Err(format!("{url} did not open: {reason}").into());
         }
+        // None for a move within the page, which is done already.
+        let Some(document) = result["loaderId"].as_str() else {
+            return Ok(());
+        };
+        self.world
+            .wait(super::CALL_PATIENCE, self.call.control, |state| {
+                state
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.session == session && tab.document == document)
+            })
+            .then_some(())
+            .ok_or_else(|| format!("{url} did not open in time").into())
     }
 
     fn page_text(&self, session: &str) -> Result<String, ToolError> {
