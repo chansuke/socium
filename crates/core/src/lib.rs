@@ -1180,6 +1180,36 @@ impl AgentService {
         })
     }
 
+    /// Whether the user lets the model use sites of the web.
+    pub fn browser_enabled(&self) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|browser| browser.has_web())
+    }
+
+    /// Lets the model use sites of the web in this session, or ends it
+    /// (ADR 27), and returns what to tell the user. The tools sent to the
+    /// model stay the same.
+    pub fn set_browser(&mut self, on: bool) -> Result<String, AgentError> {
+        let refuse = |reason: String| AgentError::from(Error::other(reason));
+        if on == self.browser_enabled() {
+            let state = if on { "on" } else { "off" };
+            return Ok(format!("The web is already {state}"));
+        }
+        let browser = self.browser.as_ref().ok_or_else(|| {
+            refuse("The browser is not enabled: set enabled = true under [browser] in config.toml and restart".into())
+        })?;
+        browser.set_web(on).map_err(refuse)?;
+        if !on {
+            self.control.revoke_sites();
+        }
+        Ok(if on {
+            "The web is on. The model asks before it reads a site and before it clicks or types on one, in a browser window of Socium's own. Log in there yourself where a site needs it: the model fills in no passwords. /browser off closes it".into()
+        } else {
+            "The web is off, and no site is allowed any more. Logins stay in Socium's browser profile".into()
+        })
+    }
+
     /// User subagent types and every registered model whose provider can
     /// be built, for subagents to run on.
     fn load_subagents(&self) -> (Vec<SubagentType>, Vec<SubagentModel>, Vec<String>) {
@@ -3121,6 +3151,88 @@ mod tests {
         let messages = requests[2]["messages"].as_array().unwrap();
         let result = &messages.last().unwrap()["content"][0]["content"];
         assert_eq!(result[1]["media_type"], "image/png", "{result}");
+    }
+
+    /// ADR 27: the web needs the user's switch as well as the setting, its
+    /// sites ask also when approvals are skipped, and the tools stay the same.
+    #[tokio::test]
+    async fn sites_of_the_web_ask_even_when_approvals_are_skipped() {
+        let workspace = make_temp_dir("web_turn");
+        let home = make_temp_dir("web_home");
+        let visit = |id: &str| {
+            Ok(crate::providers::ProviderResponse {
+                message: crate::conversation::AgentMessageResponse {
+                    content: vec![ContentBlock::ToolUse {
+                        id: id.into(),
+                        name: "browser".into(),
+                        input: json!({"actions": [{"action": "navigate", "url": "https://shop.example/"}]}),
+                    }],
+                    ..Default::default()
+                },
+                streamed_text: false,
+                usage: None,
+            })
+        };
+        let provider = ScriptedProvider::new(vec![
+            visit("c1"),
+            Ok(text_provider_response("It is off.", None)),
+            visit("c2"),
+            Ok(text_provider_response("Refused.", None)),
+        ]);
+        let requests = provider.recorded_requests.clone();
+        let mut service =
+            service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
+        let refused = service.set_browser(true).unwrap_err().to_string();
+        assert!(refused.contains("[browser]"), "{refused}");
+        let state = home.path().display().to_string();
+        let path = format!(
+            "{}:/usr/bin:/opt/google/chrome",
+            crate::host::process_env("PATH").unwrap_or_default()
+        );
+        service.env = std::sync::Arc::new(move |name| match name {
+            "HOME" | "XDG_RUNTIME_DIR" => Some(state.clone()),
+            "PATH" => Some(path.clone()),
+            _ => None,
+        });
+        let (settings, _) = crate::Settings::from_toml("[browser]\nenabled = true", None).unwrap();
+        service.install_settings(settings);
+        service.apply_model_limits();
+        if crate::browser::tests::browser_for_tests(home.path()).is_none() {
+            return;
+        }
+        service.skip_approvals();
+        let control = service.task_control();
+        control.enable_interactive_approval();
+        let mut asked = Vec::new();
+        for on in [false, true] {
+            service.set_browser(on).unwrap();
+            service
+                .submit_with_progress("look".into(), |event| {
+                    if let crate::AgentProgress::ApprovalRequested {
+                        request_id, input, ..
+                    } = event
+                    {
+                        asked.push(input);
+                        assert!(control.answer(request_id, crate::ApprovalAnswer::Deny));
+                    }
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].contains("https://shop.example/"), "{asked:?}");
+        let site = crate::access::Grant::Site(crate::access::SiteGrant {
+            origin: "https://shop.example".into(),
+            access: crate::access::SiteAccess::Operate,
+        });
+        control.grant(site.clone());
+        service.set_browser(false).unwrap();
+        assert!(!control.is_granted(&site), "a site outlived the switch");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0]["tools"], requests[3]["tools"]);
+        let off = requests[1]["messages"].to_string();
+        assert!(off.contains("turn the web on with /browser"), "{off}");
     }
 
     #[test]

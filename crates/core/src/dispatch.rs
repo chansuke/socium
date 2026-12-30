@@ -104,20 +104,29 @@ where
         }
         if crate::browser::is_browser_tool(name) {
             let browser = browser.ok_or_else(|| ToolError::UnsupportedTool(name.into()))?;
-            // Its pages come from the workspace and reach nothing else, so
-            // no call asks (ADR 27).
-            before_execute(crate::constants::ALLOWED_BY_POLICY).map_err(|e| {
+            // Pages of the workspace and of this machine reach nothing else,
+            // so they do not ask. Which site of the web a page goes to is
+            // known only while it runs, so the browser asks by itself, in
+            // every mode (ADR 27).
+            let authorization = if browser.has_web() {
+                crate::constants::APPROVED_PER_SITE
+            } else {
+                crate::constants::ALLOWED_BY_POLICY
+            };
+            before_execute(authorization).map_err(|e| {
                 format!("Could not persist execution intent; tool was not started: {e}")
             })?;
             return browser.run(
                 name,
                 crate::browser::BrowserCall {
                     workspace_root,
+                    tool_use_id,
                     input,
                     control,
                     images,
                     sensitive: &settings.approval.sensitive,
                 },
+                on_progress,
             );
         }
         let granted = |grant: &crate::access::Grant| control.is_granted(grant);

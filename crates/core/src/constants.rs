@@ -39,6 +39,8 @@ pub const MAX_COMMAND_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_KEPT_COMMAND_OUTPUTS: usize = 100;
 /// Desktop control: a list of actions on the screen.
 pub(crate) const COMPUTER_TOOL_NAME: &str = "computer";
+/// A list of actions on web pages.
+pub(crate) const BROWSER_TOOL_NAME: &str = "browser";
 pub const TEXT_EDITOR_TOOL_NAME: &str = "str_replace_based_edit_tool";
 // Keep this aligned with Anthropic text editor tool output limits.
 pub const MAX_TEXT_EDITOR_VIEW_CHARACTERS: usize = 50_000;
@@ -138,6 +140,8 @@ pub(crate) const WORKSPACE_FILE_POLICY: &str = "workspace-file-policy";
 pub(crate) const APPROVALS_SKIPPED: &str = "approvals-skipped";
 /// Desktop control, which asks about each application while it runs.
 pub(crate) const APPROVED_PER_APPLICATION: &str = "approved-per-application";
+/// The browser with the web on, which asks about each site while it runs.
+pub(crate) const APPROVED_PER_SITE: &str = "approved-per-site";
 /// The variable that names the directory of user-defined subagent types.
 pub(crate) const AGENTS_DIR_ENV: &str = "SOCIUM_AGENTS_DIR";
 /// The first line of a tool result whose commit left other changes behind.

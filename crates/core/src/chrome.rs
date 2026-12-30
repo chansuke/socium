@@ -65,7 +65,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Connection {
-    /// Calls `method` and waits for its result, at most `patience`.
+    /// Calls `method` and waits for its result, at most `patience`. While it
+    /// waits, `is_cancelled` runs again and again. It may take its time, such
+    /// as to ask the user, which does not count.
     pub(crate) fn call(
         &self,
         session: Option<&str>,
@@ -75,14 +77,17 @@ impl Connection {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Value, ChromeError> {
         let (id, answer) = self.submit(session, method, params)?;
-        let deadline = Instant::now() + patience;
+        let mut deadline = Instant::now() + patience;
         loop {
             match answer.recv_timeout(TICK) {
                 Ok(result) => return result,
                 Err(RecvTimeoutError::Disconnected) => return Err(ChromeError::Ended),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            let given_up = if is_cancelled() {
+            let before = Instant::now();
+            let is_cancelled = is_cancelled();
+            deadline += before.elapsed();
+            let given_up = if is_cancelled {
                 ChromeError::Cancelled
             } else if Instant::now() >= deadline {
                 ChromeError::Timeout(method.to_string())
@@ -259,6 +264,20 @@ impl Chrome {
         &self.connection
     }
 
+    /// Asks it to close and waits at most `patience`, so that it writes what
+    /// its profile keeps, such as a login. Dropping it ends it at once.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Chrome may close its pipes before it wrote its profile, and only Linux has a descriptor for the exit of a child"
+    )]
+    pub(crate) fn close(&mut self, patience: Duration) {
+        self.connection.send(None, "Browser.close", json!({}));
+        let deadline = Instant::now() + patience;
+        while self.is_running() && Instant::now() < deadline {
+            std::thread::sleep(TICK);
+        }
+    }
+
     /// Whether it still runs.
     pub(crate) fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -399,6 +418,48 @@ mod tests {
         assert_eq!(call(&chrome, "Two"), Err(ChromeError::Ended));
         let _ = chrome.child.wait();
         assert!(!chrome.is_running());
+    }
+
+    #[test]
+    fn it_may_finish_what_it_does_when_it_is_closed() {
+        let (dir, mut chrome, _events) = fake(
+            "import time\n\
+             if read()['method'] == 'Browser.close':\n    \
+                 time.sleep(0.2); open('kept', 'w').close()",
+        );
+        chrome.close(PATIENCE);
+        assert!(!chrome.is_running());
+        assert!(dir.path().join("kept").exists());
+
+        let (_dir, mut chrome, _events) = fake("while True: read()");
+        chrome.close(TICK);
+        assert!(chrome.is_running());
+    }
+
+    /// The caller may ask the user meanwhile, who answers when they like.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller takes longer than the limit on purpose"
+    )]
+    fn time_the_caller_takes_does_not_count_as_waiting() {
+        let (_dir, chrome, _events) = fake(
+            "import time\n\
+             a = read(); time.sleep(0.5)\n\
+             write({'id': a['id'], 'result': 'late'})\n\
+             read()",
+        );
+        let patience = Duration::from_millis(250);
+        let has_asked = std::cell::Cell::new(false);
+        let answer = chrome
+            .connection()
+            .call(None, "One", json!({}), patience, &|| {
+                if !has_asked.replace(true) {
+                    std::thread::sleep(patience * 2);
+                }
+                false
+            });
+        assert_eq!(answer, Ok(json!("late")));
     }
 
     #[test]

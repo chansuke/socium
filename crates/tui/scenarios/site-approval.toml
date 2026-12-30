@@ -1,0 +1,10 @@
+description = "A request to use a site names the page, what is allowed on it, and the session option"
+fixture = "site approval"
+
+[[step]]
+expect = [
+  "wants to open https://shop.example/items",
+  "The site gets the URL above",
+  "❯ 1. Allow once",
+  "reading https://shop.example",
+]

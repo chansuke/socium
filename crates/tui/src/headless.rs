@@ -35,7 +35,12 @@ const STDIN_WAIT: Duration = Duration::from_secs(3);
     clippy::print_stderr,
     reason = "socium -p reports errors on stderr and has no terminal UI"
 )]
-pub(crate) async fn main(start: SessionStart, print: Print, skip_permissions: bool) -> i32 {
+pub(crate) async fn main(
+    start: SessionStart,
+    print: Print,
+    skip_permissions: bool,
+    browser: bool,
+) -> i32 {
     let stdin = if std::io::stdin().is_terminal() {
         String::new()
     } else {
@@ -62,7 +67,12 @@ pub(crate) async fn main(start: SessionStart, print: Print, skip_permissions: bo
     }
     let mut agent = match AgentService::from_current_dir(start)
         .and_then(|mut agent| agent.wait_for_sandbox().map(|()| agent))
-    {
+        .and_then(|mut agent| {
+            if browser {
+                agent.set_browser(true)?;
+            }
+            Ok(agent)
+        }) {
         Ok(mut agent) => {
             if skip_permissions {
                 agent.skip_approvals();

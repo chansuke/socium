@@ -69,8 +69,17 @@ impl Tree {
         let mut nodes = HashMap::new();
         let mut frames = HashMap::new();
         let mut root = String::new();
+        // Leave to read a page of the web is no leave to read what it shows
+        // of other sites.
+        let foreign = match driver.is_web() {
+            true => super::frames::foreign_in(&frame_tree["frameTree"]),
+            false => Vec::new(),
+        };
         let mut waiting = vec![(&frame_tree["frameTree"], true)];
         while let Some((frame, is_main)) = waiting.pop() {
+            if foreign.iter().any(|id| frame["frame"]["id"] == *id) {
+                continue;
+            }
             waiting.extend(
                 frame["childFrames"]
                     .as_array()
@@ -273,7 +282,7 @@ impl Driver<'_> {
     }
 
     fn list(&self, tab: u32, elements: &[Element], most: usize) -> Result<String, ToolError> {
-        let mut state = self.world.lock();
+        let mut state = self.world().lock();
         let tab = state.tab(Some(tab))?;
         let mut text = String::new();
         let mut length = 0;

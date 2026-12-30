@@ -749,6 +749,20 @@ impl App {
                 self.status = Some("Desktop control".to_string());
                 self.refresh_context_metrics();
             }
+            SlashAction::Browser => {
+                let agent = self.agent_mut()?;
+                let message = match argument.as_deref() {
+                    None | Some("on") => agent.set_browser(true),
+                    Some("off") => agent.set_browser(false),
+                    Some(other) => Ok(format!(
+                        "/browser takes on or off, not '{other}'. The web is {}",
+                        if agent.browser_enabled() { "on" } else { "off" }
+                    )),
+                }
+                .unwrap_or_else(|err| format!("The web stays as it was: {err}"));
+                self.push_message(Speaker::System, message);
+                self.status = Some("Browser".to_string());
+            }
             SlashAction::Undo => {
                 let message = match self.agent_mut()?.undo(argument.as_deref()) {
                     Ok(paths) => format!("Undid the last edit of {}", paths.join(", ")),

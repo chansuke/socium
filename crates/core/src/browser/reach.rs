@@ -17,6 +17,8 @@ pub(super) enum Reach {
     Workspace,
     /// Servers on this machine.
     Localhost,
+    /// Sites of the web, in a Chrome of their own.
+    Web,
 }
 
 impl Reach {
@@ -47,7 +49,8 @@ impl Reach {
     /// for what passes the protocol by as well, such as WebSockets.
     pub(super) fn resolver_rules(self, hosts: &[String]) -> String {
         let local = match self {
-            Self::Workspace => &[],
+            // The web has no such rules: its Chrome is started without them.
+            Self::Workspace | Self::Web => &[],
             Self::Localhost => LOOPBACK,
         };
         let mut rules: Vec<String> = local

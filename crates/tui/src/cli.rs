@@ -12,6 +12,8 @@ pub(crate) struct Args {
     pub(crate) skip_permissions: bool,
     /// `--computer`: start with desktop control on.
     pub(crate) computer: bool,
+    /// `--browser`: start with the web on.
+    pub(crate) browser: bool,
 }
 
 /// `-p [PROMPT] [--output-format FMT]`.
@@ -97,8 +99,10 @@ pub(crate) fn usage(program: &str) -> String {
                               Run every tool call without asking, commits and\n                     \
                               edits to files host tools run included. Deny\n                     \
                               rules and the sandbox still apply. Desktop\n                     \
-                              control asks all the same.\n      \
-               --computer    Start with desktop control on, as /computer does\n  \
+                              control and websites ask all the same.\n      \
+               --computer    Start with desktop control on, as /computer does\n      \
+               --browser     Start with the web on, as /browser does. With -p,\n                     \
+                              only browser.allow_origins of config.toml opens\n  \
            -h, --help         Show this help\n  \
            -V, --version      Show the version\n\
          \n\
@@ -126,6 +130,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions: false,
             computer: false,
+            browser: false,
         });
     }
     if args.first().is_some_and(|arg| arg == "models") {
@@ -134,6 +139,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions: false,
             computer: false,
+            browser: false,
         });
     }
     let mut args = args.into_iter().peekable();
@@ -143,6 +149,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions: false,
             computer: false,
+            browser: false,
         });
     }
     let mut launch = None;
@@ -151,6 +158,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut format = None;
     let mut skip_permissions = false;
     let mut computer = false;
+    let mut browser = false;
     let set = |next: Launch, launch: &mut Option<Launch>| match launch {
         Some(Launch::Help) => Ok(()),
         Some(_) if next != Launch::Help => {
@@ -172,6 +180,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "-p" | "--print" => print = true,
             "--dangerously-skip-permissions" => skip_permissions = true,
             "--computer" => computer = true,
+            "--browser" => browser = true,
             "--output-format" => {
                 let value = args
                     .next()
@@ -203,6 +212,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions,
             computer,
+            browser,
         });
     }
     if computer {
@@ -217,6 +227,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
         print: Some(Print { prompt, format }),
         skip_permissions,
         computer,
+        browser,
     })
 }
 
@@ -336,6 +347,7 @@ mod tests {
                 print,
                 skip_permissions: false,
                 computer: false,
+                browser: false,
             })
         };
         assert_eq!(
@@ -354,6 +366,7 @@ mod tests {
                 print: print(Some("go on"), OutputFormat::Text),
                 skip_permissions: false,
                 computer: false,
+                browser: false,
             })
         );
         assert_eq!(
@@ -411,6 +424,13 @@ mod tests {
         assert!(!printed(&[]).unwrap().computer);
         assert!(printed(&["-c", "--computer"]).unwrap().computer);
         assert!(printed(&["--computer", "-p", "q"]).is_err());
+    }
+
+    #[test]
+    fn the_web_starts_on_where_asked_also_without_a_terminal() {
+        assert!(!printed(&[]).unwrap().browser);
+        assert!(printed(&["-c", "--browser"]).unwrap().browser);
+        assert!(printed(&["--browser", "-p", "q"]).unwrap().browser);
     }
 
     #[test]
@@ -480,6 +500,7 @@ mod tests {
                 print: None,
                 skip_permissions: false,
                 computer: false,
+                browser: false,
             })
         };
         assert_eq!(

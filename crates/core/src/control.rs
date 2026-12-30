@@ -136,6 +136,14 @@ impl TaskControl {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|grant| !matches!(grant, Grant::App(_)));
     }
+    /// Forgets which sites the user allowed.
+    pub(crate) fn revoke_sites(&self) {
+        self.0
+            .grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|grant| !matches!(grant, Grant::Site(_)));
+    }
     /// Asks the user and waits for the answer or a cancellation; there is
     /// no deadline, so a user who stepped away is not taken as a refusal.
     pub(crate) fn approve(

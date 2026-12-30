@@ -131,6 +131,10 @@ pub(crate) struct BrowserSettings {
     /// Hosts that pages may connect to besides their own server, in lower
     /// case; `*.` stands for every host below a domain.
     pub(crate) local_connect: Vec<String>,
+    /// Origins of the web that the model uses without asking.
+    pub(crate) allow_origins: Vec<String>,
+    /// Origins of the web that are refused without asking.
+    pub(crate) deny_origins: Vec<String>,
 }
 
 /// One `[mcp.servers.<name>]` table (ADR 29, ADR 30).
@@ -579,6 +583,24 @@ struct RawBrowser {
     program: Option<PathBuf>,
     #[serde(default)]
     local_connect: Vec<String>,
+    #[serde(default)]
+    allow_origins: Vec<String>,
+    #[serde(default)]
+    deny_origins: Vec<String>,
+}
+
+/// `text` as a browser writes an origin, if it is one of the web and nothing
+/// more: no path, no user, no pattern.
+fn web_origin(text: &str) -> Option<String> {
+    let url = reqwest::Url::parse(text).ok()?;
+    let is_plain = matches!(url.scheme(), "http" | "https")
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !url.host_str().unwrap_or_default().contains('*');
+    is_plain.then(|| url.origin().ascii_serialization())
 }
 
 /// `host` in lower case if it is a name or an IPv4 address, with `*.` before
@@ -696,9 +718,9 @@ struct RawApproval {
     sensitive: Option<Vec<String>>,
 }
 
-/// Directories and files that configure Socium, and the MCP token store:
-/// none of them may be inside a workspace, or the model could rewrite its
-/// own limits or read a token. The files read from the configuration
+/// Directories and files that configure Socium, the MCP token store and the
+/// browser's profile: none of them may be inside a workspace, or the model
+/// could rewrite its own limits or read a token or login. The files read from the configuration
 /// directory are listed too, since each may link elsewhere.
 pub(crate) fn config_paths(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -708,9 +730,8 @@ pub(crate) fn config_paths(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<PathB
         listed_dirs.extend([dir.join("agents"), dir.join(crate::models::MODELS_DIR_NAME)]);
         paths.push(dir);
     }
-    if let Some(store) = crate::host::mcp_token_dir(lookup) {
-        paths.push(store);
-    }
+    paths.extend(crate::host::mcp_token_dir(lookup));
+    paths.extend(crate::host::browser_profile_dir(lookup));
     for variable in [
         CONFIG_FILE_ENV,
         crate::models::MODELS_FILE_ENV,
@@ -1002,9 +1023,25 @@ impl Settings {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let origins = |key: &str, origins: &[String]| {
+            origins
+                .iter()
+                .map(|origin| {
+                    web_origin(origin).ok_or_else(|| {
+                        format!(
+                            "browser.{key} needs origins such as https://example.com, not '{origin}'"
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let allow_origins = origins("allow_origins", &raw.browser.allow_origins)?;
+        let deny_origins = origins("deny_origins", &raw.browser.deny_origins)?;
         let browser = raw.browser.enabled.then_some(BrowserSettings {
             program: raw.browser.program,
             local_connect,
+            allow_origins,
+            deny_origins,
         });
         let mut mcp_servers = Vec::new();
         let mut mcp_disabled = Vec::new();
@@ -1080,6 +1117,12 @@ impl Settings {
                 line.push_str(&format!(
                     "; pages also connect to {}",
                     browser.local_connect.join(", ")
+                ));
+            }
+            if !browser.allow_origins.is_empty() {
+                line.push_str(&format!(
+                    "; with /browser on, it also uses these sites without asking: {}",
+                    browser.allow_origins.join(", ")
                 ));
             }
             lines.push(line);
@@ -1870,6 +1913,40 @@ mod tests {
         ] {
             let err = hosts(&format!("{wrong:?}")).unwrap_err();
             assert!(err.contains("local_connect"), "{wrong}: {err}");
+        }
+    }
+
+    #[test]
+    fn sites_are_named_by_their_whole_origin() {
+        let read = |key: &str, origin: &str| {
+            let toml = format!("[browser]\nenabled = true\n{key} = [{origin:?}]");
+            Settings::from_toml(&toml, None).map(|(settings, _)| settings)
+        };
+        for (written, origin) in [
+            ("https://Example.com", "https://example.com"),
+            ("https://example.com:443/", "https://example.com"),
+            ("http://wiki.corp:8080", "http://wiki.corp:8080"),
+        ] {
+            let allowed = read("allow_origins", written).unwrap();
+            assert_eq!(allowed.browser.as_ref().unwrap().allow_origins, [origin]);
+            assert!(allowed.summary()[0].contains(origin));
+            let denied = read("deny_origins", written).unwrap();
+            assert_eq!(denied.browser.unwrap().deny_origins, [origin]);
+        }
+        for wrong in [
+            "",
+            "example.com",
+            "https://*.example.com",
+            "https://example.com/path",
+            "https://example.com/?q",
+            "https://user@example.com",
+            "file:///etc",
+            "chrome://settings",
+        ] {
+            for key in ["allow_origins", "deny_origins"] {
+                let err = read(key, wrong).unwrap_err();
+                assert!(err.contains(key), "{wrong}: {err}");
+            }
         }
     }
 

@@ -2,36 +2,48 @@
 //! workspace directory that pages come from, and `browser` opens, reads and
 //! operates them in a Chrome that reaches no network, or only servers on
 //! this machine.
+use crate::access::{Grant, SiteAccess, SiteGrant};
 use crate::chrome::{Chrome, Connection, Event};
 use crate::control::TaskControl;
 use crate::conversation::{ToolContent, ToolDefinition};
 use crate::images::ImageStore;
+use crate::progress::AgentProgress;
 use crate::settings::{BrowserSettings, PathPatterns};
 use crate::tool_error::ToolError;
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod actions;
+mod frames;
 mod keys;
+mod leave;
 mod logs;
 mod page;
 mod reach;
 mod site;
 #[cfg(test)]
 pub(crate) mod tests;
+mod web;
+#[cfg(test)]
+mod web_tests;
 
+pub(crate) use crate::constants::BROWSER_TOOL_NAME;
 pub(crate) use actions::looks_at_a_page;
+use leave::{Held, InUse};
 use logs::{Logs, redact};
 use reach::Reach;
 use site::{FileVersion, ORIGIN, Site};
+use web::{Decision, Sites};
 
-pub(crate) const BROWSER_TOOL_NAME: &str = "browser";
+/// How long a Chrome that keeps its profile may take to write it.
+const CLOSE_PATIENCE: Duration = Duration::from_secs(5);
 pub(crate) const BROWSER_FILES_TOOL_NAME: &str = "browser_files";
 
 /// Looked for in this order when the user names no program.
@@ -81,6 +93,7 @@ pub(crate) fn tool_definitions() -> [ToolDefinition; 2] {
 #[derive(Clone, Copy)]
 pub(crate) struct BrowserCall<'a> {
     pub(crate) workspace_root: &'a Path,
+    pub(crate) tool_use_id: &'a str,
     pub(crate) input: &'a Value,
     pub(crate) control: &'a TaskControl,
     /// `None` for a model that reads no images.
@@ -95,6 +108,15 @@ pub(crate) struct BrowserControl {
     language: Option<String>,
     /// Where the profile is made.
     runtime_dir: PathBuf,
+    /// For the workspace and this machine.
+    work: Slot,
+    /// `None` for a subagent.
+    web: Option<Web>,
+}
+
+/// One Chrome at a time, and what is known of its pages.
+#[derive(Default)]
+struct Slot {
     world: Arc<World>,
     running: Mutex<Option<Running>>,
 }
@@ -104,12 +126,27 @@ pub(crate) struct BrowserControl {
 struct World {
     /// Hosts that pages may connect to in every browser (`local_connect`).
     hosts: Vec<String>,
+    /// Which sites the model may use; `None` where pages reach no web.
+    sites: Option<Sites>,
+    /// The number of the last tab, of every Chrome of the session.
+    last_tab: Arc<AtomicU32>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct State {
+    /// Whether a call runs, so that pages move for the model.
+    is_in_use: bool,
+    /// Pages of the web that wait to go to another site.
+    held: Vec<Held>,
+    /// Sites the user allowed once, by the tab that shows them.
+    leave: Vec<(u32, SiteGrant)>,
+    /// The frames that run in a process of their own: by their session, that
+    /// of the page or frame around them and their ID.
+    frames: HashMap<String, (String, String)>,
+    /// Whether Socium opens a tab. Others in a web Chrome are the user's.
+    expects_tab: bool,
     /// What the running Chrome was started for.
     reach: Reach,
     /// How many were started. One that was stopped may still be heard.
@@ -119,7 +156,6 @@ struct State {
     owners: HashMap<String, u32>,
     site: Option<Site>,
     tabs: Vec<Tab>,
-    last_tab: u32,
     active: u32,
     /// When a page last loaded something.
     last_activity: Option<Instant>,
@@ -158,32 +194,174 @@ struct Tab {
 }
 
 struct Running {
-    // Before the profile, so Chrome has ended when that is removed.
+    // Before the profile, so Chrome has ended when that is given up.
     chrome: Chrome,
-    _profile: Profile,
+    profile: Profile,
 }
 
-/// A directory of its own for one Chrome, removed with it.
-struct Profile(PathBuf);
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.profile, Profile::Kept { .. }) {
+            self.chrome.close(CLOSE_PATIENCE);
+        }
+    }
+}
+
+/// The directory of one Chrome.
+enum Profile {
+    /// Removed with it.
+    Fresh(PathBuf),
+    /// For the web, with the logins the user made in it.
+    Kept {
+        path: PathBuf,
+        /// Held as long as this Chrome uses it.
+        _lock: std::fs::File,
+    },
+}
 
 impl Profile {
-    fn create(parent: &Path) -> std::io::Result<Self> {
+    fn fresh(parent: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(parent)?;
         for number in 0u32.. {
             let path = parent.join(format!("browser-{}-{number}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => return Ok(Self::Fresh(path)),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
         }
         Err(std::io::Error::other("no free name"))
     }
+
+    fn kept(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        // It holds logins: not one that others can open or that leads away.
+        let found = std::fs::symlink_metadata(path)?;
+        if !found.is_dir() || found.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::other(format!(
+                "{} must be a directory open to its owner only (chmod 700)",
+                path.display()
+            )));
+        }
+        let lock = std::fs::File::create(path.join("socium.lock"))?;
+        lock.try_lock().map_err(|_| {
+            std::io::Error::other("another Socium uses it. Turn its /browser off, or exit it")
+        })?;
+        Ok(Self::Kept {
+            path: path.to_path_buf(),
+            _lock: lock,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Fresh(path) | Self::Kept { path, .. } => path,
+        }
+    }
 }
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Self::Fresh(path) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// What the Chrome for the web takes from the user's environment, to show
+/// its window and let them type into it.
+const DISPLAY_VARIABLES: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XMODIFIERS",
+    "GTK_IM_MODULE",
+];
+
+/// The Chrome that opens sites of the web.
+struct Web {
+    slot: Slot,
+    /// Its own profile; `None` without a home directory.
+    profile: Option<PathBuf>,
+    display: Vec<(String, String)>,
+    /// Whether the user turned it on for this session.
+    is_on: AtomicBool,
+    /// Whether the model used it last.
+    is_current: AtomicBool,
+    #[cfg(test)]
+    arguments: Vec<String>,
+}
+
+impl Web {
+    fn new(
+        settings: &BrowserSettings,
+        env: &dyn Fn(&str) -> Option<String>,
+        last_tab: Arc<AtomicU32>,
+    ) -> Self {
+        let mut display: Vec<(String, String)> = DISPLAY_VARIABLES
+            .iter()
+            .filter_map(|name| Some((name.to_string(), env(name)?)))
+            .collect();
+        // Its default lies in the home directory, which Chrome gets another of.
+        if env("XAUTHORITY").is_none()
+            && let Some(home) = env("HOME")
+        {
+            display.push(("XAUTHORITY".into(), format!("{home}/.Xauthority")));
+        }
+        Self {
+            slot: Slot {
+                world: Arc::new(World {
+                    sites: Some(Sites::new(settings)),
+                    last_tab,
+                    ..World::default()
+                }),
+                running: Mutex::default(),
+            },
+            profile: crate::host::browser_profile_dir(env),
+            display,
+            is_on: AtomicBool::new(false),
+            is_current: AtomicBool::new(false),
+            #[cfg(test)]
+            arguments: Vec::new(),
+        }
+    }
+
+    fn arguments(&self) -> Vec<String> {
+        let has_screen = self
+            .display
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "DISPLAY" | "WAYLAND_DISPLAY"));
+        let mut arguments: Vec<String> = [
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
+            "--disable-sync",
+            "--password-store=basic",
+            // A page made ahead would be of a site nobody was asked about.
+            "--disable-features=Prerender2",
+        ]
+        .map(String::from)
+        .to_vec();
+        if has_screen {
+            // Shows the whole page to the user, below Chrome's own bars.
+            let (width, height) = VIEWPORT;
+            arguments.push(format!("--window-size={width},{}", height + 100));
+        } else {
+            arguments.push("--headless=new".into());
+        }
+        #[cfg(test)]
+        arguments.extend(self.arguments.iter().cloned());
+        arguments.push("about:blank".into());
+        arguments
     }
 }
 
@@ -210,17 +388,68 @@ impl BrowserControl {
             .filter(|dir| dir.is_absolute())
             .unwrap_or_else(std::env::temp_dir)
             .join("socium");
+        let work = Slot::reaching(settings.local_connect.clone());
+        let web = Web::new(settings, env, work.world.last_tab.clone());
         Self {
             program,
             path,
             language: env("LANG"),
             runtime_dir,
-            world: Arc::new(World {
-                hosts: settings.local_connect.clone(),
-                ..World::default()
-            }),
-            running: Mutex::default(),
+            work,
+            web: Some(web),
         }
+    }
+
+    /// Whether the user has the web on.
+    pub(crate) fn has_web(&self) -> bool {
+        self.web().is_some()
+    }
+
+    fn web(&self) -> Option<&Web> {
+        self.web
+            .as_ref()
+            .filter(|web| web.is_on.load(Ordering::Acquire))
+    }
+
+    /// Refuses a URL that no answer of the user would open, before a window
+    /// opens for it.
+    fn refuse_never_opened(&self, url: &str) -> Result<(), ToolError> {
+        let Some(web) = self.web() else {
+            return Err(format!(
+                "Only pages of the workspace, at {ORIGIN}/, and servers on localhost open. The user can turn the web on with /browser"
+            )
+            .into());
+        };
+        let decision = web
+            .slot
+            .world
+            .sites
+            .as_ref()
+            .map(|sites| sites.decide(url, SiteAccess::Read, &|_| false));
+        match decision {
+            Some(Decision::Refused(why)) => Err(format!("Not opened: {why}").into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Lets the model use the web, or closes its Chrome.
+    pub(crate) fn set_web(&self, on: bool) -> Result<(), String> {
+        let Some(web) = &self.web else {
+            return Err("this agent has no browser for the web".into());
+        };
+        if on && web.profile.is_none() {
+            return Err("neither XDG_STATE_HOME nor HOME says where its profile goes".into());
+        }
+        web.is_on.store(on, Ordering::Release);
+        if !on {
+            web.is_current.store(false, Ordering::Release);
+            *web.slot
+                .running
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = None;
+            web.slot.world.start_over(Reach::Web);
+        }
+        Ok(())
     }
 
     /// Another browser with the same settings, and no pages yet.
@@ -230,25 +459,34 @@ impl BrowserControl {
             path: self.path.clone(),
             language: self.language.clone(),
             runtime_dir: self.runtime_dir.clone(),
-            world: Arc::new(World {
-                hosts: self.world.hosts.clone(),
-                ..World::default()
-            }),
-            running: Mutex::default(),
+            work: Slot::reaching(self.work.world.hosts.clone()),
+            web: None,
         }
     }
 
-    pub(crate) fn run(&self, name: &str, call: BrowserCall<'_>) -> Result<ToolContent, ToolError> {
+    pub(crate) fn run(
+        &self,
+        name: &str,
+        call: BrowserCall<'_>,
+        on_progress: &mut dyn FnMut(AgentProgress),
+    ) -> Result<ToolContent, ToolError> {
         if name == BROWSER_FILES_TOOL_NAME {
             return self.choose_site(call).map(Into::into);
         }
-        let reach = self.world.lock().reach;
-        let connection = self.connection(reach, call.control)?;
+        let web = self.web();
+        let slot = match web {
+            Some(web) if web.is_current.load(Ordering::Acquire) => &web.slot,
+            _ => &self.work,
+        };
+        let worlds: Vec<&World> = web.iter().map(|web| &*web.slot.world).collect();
+        let _in_use = InUse::start(&worlds);
         actions::run(&Driver {
             browser: self,
-            connection: RefCell::new(connection),
-            world: &self.world,
+            slot: Cell::new(slot),
+            connection: RefCell::default(),
             call,
+            once: RefCell::default(),
+            progress: RefCell::new(on_progress),
         })
     }
 
@@ -258,7 +496,7 @@ impl BrowserControl {
             return false;
         };
         let now = std::fs::metadata(&file).ok().and_then(FileVersion::of);
-        now.is_some() && self.world.lock().shown.get(&file).copied() == now
+        now.is_some() && self.work.world.lock().shown.get(&file).copied() == now
     }
 
     fn choose_site(&self, call: BrowserCall<'_>) -> Result<String, ToolError> {
@@ -267,7 +505,7 @@ impl BrowserControl {
             .ok_or("browser_files needs directory")?;
         let site = Site::open(call.workspace_root, directory, call.sensitive)?;
         let has_index = site.answer("/").status == 200;
-        self.world.lock().site = Some(site);
+        self.work.world.lock().site = Some(site);
         let directory = match directory {
             "." | "./" | "" => "the whole workspace",
             directory => directory,
@@ -281,71 +519,111 @@ impl BrowserControl {
         })
     }
 
-    /// The connection to a Chrome with `reach`, started if none runs. What
-    /// it reaches is fixed when it starts, so another reach takes a new one.
-    fn connection(&self, reach: Reach, control: &TaskControl) -> Result<Connection, ToolError> {
-        let mut running = self.running.lock().unwrap_or_else(|err| err.into_inner());
+    /// The connection to the Chrome of `slot` with `reach`, started if none
+    /// runs. What it reaches is fixed when it starts, so another reach takes
+    /// a new one.
+    fn connection(
+        &self,
+        slot: &Slot,
+        reach: Reach,
+        control: &TaskControl,
+    ) -> Result<Connection, ToolError> {
+        let mut running = slot.running.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(running) = running.as_mut()
-            && self.world.lock().reach == reach
+            && slot.world.lock().reach == reach
             && running.chrome.is_running()
         {
             return Ok(running.chrome.connection().clone());
         }
         // One that crashed takes its tabs with it.
         *running = None;
-        self.world.start_over(reach);
-        let started = self.start(reach, control)?;
+        slot.world.start_over(reach);
+        let started = self.start(&slot.world, reach, control)?;
         let connection = started.chrome.connection().clone();
         *running = Some(started);
         Ok(connection)
     }
 
-    fn start(&self, reach: Reach, control: &TaskControl) -> Result<Running, ToolError> {
+    fn start(
+        &self,
+        world: &Arc<World>,
+        reach: Reach,
+        control: &TaskControl,
+    ) -> Result<Running, ToolError> {
         let program = self.program.as_ref().ok_or(
             "Chrome was not found. Install Google Chrome or Chromium, or name it as browser.program in config.toml",
         )?;
-        let profile = Profile::create(&self.runtime_dir)
-            .map_err(|err| format!("A profile for Chrome could not be made: {err}"))?;
-        let env: Vec<(String, String)> = [
-            ("HOME", Some(profile.0.to_string_lossy().into_owned())),
+        let web = self.web.as_ref().filter(|_| reach == Reach::Web);
+        let kept = web.and_then(|web| web.profile.as_deref());
+        let profile = match kept {
+            Some(path) => Profile::kept(path),
+            None => Profile::fresh(&self.runtime_dir),
+        }
+        .map_err(|err| format!("Chrome's profile cannot be used: {err}"))?;
+        let mut env: Vec<(String, String)> = [
+            ("HOME", Some(profile.path().to_string_lossy().into_owned())),
             ("PATH", Some(self.path.clone())),
             ("LANG", self.language.clone()),
         ]
         .into_iter()
         .filter_map(|(name, value)| Some((name.to_string(), value?)))
         .collect();
-        let world = self.world.clone();
-        let this_start = world.lock().starts;
+        let arguments = match web {
+            Some(web) => {
+                env.extend(web.display.iter().cloned());
+                web.arguments()
+            }
+            None => closed_arguments(&reach.resolver_rules(&world.hosts)),
+        };
+        let this_start = {
+            let mut state = world.lock();
+            state.expects_tab = true;
+            state.starts
+        };
+        let hearing = world.clone();
         let chrome = Chrome::start(
             program,
-            &closed_arguments(&reach.resolver_rules(&self.world.hosts)),
+            &arguments,
             &env,
-            &profile.0,
+            profile.path(),
             move |connection, event| {
-                if world.lock().starts == this_start {
-                    world.hear(connection, &event);
+                if hearing.lock().starts == this_start {
+                    hearing.hear(connection, &event);
                 }
             },
         )
         .map_err(|err| err.to_string())?;
-        chrome
-            .connection()
-            .call(
-                None,
-                "Target.setAutoAttach",
-                auto_attach(),
-                START_PATIENCE,
-                &|| control.is_cancelled(),
-            )
-            .map_err(|err| err.to_string())?;
-        let running = Running {
-            chrome,
-            _profile: profile,
-        };
-        self.world
+        let running = Running { chrome, profile };
+        // Files a page sends stay out: nothing here looks at them.
+        let no_downloads = json!({"behavior": "deny"});
+        for (method, params) in [
+            ("Browser.setDownloadBehavior", no_downloads),
+            ("Target.setAutoAttach", auto_attach()),
+        ] {
+            running
+                .chrome
+                .connection()
+                .call(None, method, params, START_PATIENCE, &|| {
+                    control.is_cancelled()
+                })
+                .map_err(|err| err.to_string())?;
+        }
+        world
             .wait(START_PATIENCE, control, |state| !state.tabs.is_empty())
             .then_some(running)
             .ok_or_else(|| "Chrome started but opened no page".into())
+    }
+}
+
+impl Slot {
+    fn reaching(hosts: Vec<String>) -> Self {
+        Self {
+            world: Arc::new(World {
+                hosts,
+                ..World::default()
+            }),
+            running: Mutex::default(),
+        }
     }
 }
 
@@ -399,6 +677,9 @@ impl World {
         state.starts += 1;
         state.tabs.clear();
         state.owners.clear();
+        state.frames.clear();
+        state.held.clear();
+        state.leave.clear();
         state.last_activity = None;
     }
 
@@ -434,23 +715,44 @@ impl World {
                 let info = &event.params["targetInfo"];
                 let session = text(&event.params["sessionId"]);
                 let is_page = info["type"] == "page";
-                set_up(connection, &session, is_page);
+                if is_page && self.sites.is_some() && !self.lock().is_own(info) {
+                    // One the user opened: let it go without a look.
+                    connection.send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}));
+                    connection.send(
+                        None,
+                        "Target.detachFromTarget",
+                        json!({"sessionId": session}),
+                    );
+                    return;
+                }
+                set_up(connection, &session, is_page, self.sites.is_some());
                 // Only now, so what an action sends comes after the setup.
                 let mut state = self.lock();
                 if is_page {
-                    state.add_tab(text(&info["targetId"]), session);
-                } else if let Some(owner) = event
-                    .session
-                    .and_then(|parent| state.owners.get(parent).copied())
-                {
-                    state.owners.insert(session, owner);
+                    state.expects_tab = false;
+                    let number = self.last_tab.fetch_add(1, Ordering::Relaxed) + 1;
+                    state.add_tab(number, text(&info["targetId"]), session);
+                } else if let Some(parent) = event.session {
+                    let is_frame = info["type"] == "iframe";
+                    if is_frame {
+                        let frame = (parent.to_string(), text(&info["targetId"]));
+                        state.frames.insert(session.clone(), frame);
+                    }
+                    // What a frame of another site logs is not the page's.
+                    if let Some(owner) = state.owners.get(parent).copied()
+                        && !(is_frame && self.sites.is_some())
+                    {
+                        state.owners.insert(session, owner);
+                    }
                 }
             }
             "Target.detachedFromTarget" => {
                 let session = text(&event.params["sessionId"]);
                 let mut state = self.lock();
                 state.tabs.retain(|tab| tab.session != session);
+                state.held.retain(|held| held.session != session);
                 state.owners.remove(&session);
+                state.frames.remove(&session);
             }
             "Fetch.requestPaused" => self.answer(connection, event),
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
@@ -470,6 +772,14 @@ impl World {
                     tab.document = text(&event.params["frame"]["loaderId"]);
                     tab.refs.clear();
                     tab.names.clear();
+                    let number = tab.number;
+                    let origin = reqwest::Url::parse(&text(&event.params["frame"]["url"]))
+                        .map(|url| url.origin().ascii_serialization())
+                        .unwrap_or_default();
+                    // Leave for one page ends where it goes to another site.
+                    state
+                        .leave
+                        .retain(|(tab, grant)| *tab != number || grant.origin == origin);
                 }
             }
             "Page.javascriptDialogOpening" => {
@@ -543,6 +853,45 @@ impl World {
             }
             return;
         }
+        if let Some(sites) = &self.sites {
+            let mut state = self.lock();
+            let session = event.session.unwrap_or_default();
+            let tab = state
+                .tabs
+                .iter()
+                .find(|tab| tab.session == session && event.params["frameId"] == tab.target)
+                .map(|tab| tab.number);
+            // Frames are shown, and covered where the model looks.
+            let Some(tab) = tab else {
+                drop(state);
+                return go_on();
+            };
+            let leave = state.leave_in(Some(tab));
+            let decision = sites.decide(url, SiteAccess::Read, &|grant| {
+                crate::access::grants_cover(&leave, grant)
+            });
+            match decision {
+                Decision::Ask(_) if state.is_in_use => state.held.push(Held {
+                    tab,
+                    session: session.to_string(),
+                    request: request.as_str().unwrap_or_default().to_string(),
+                    method: event.params["request"]["method"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    url: url.to_string(),
+                }),
+                Decision::Allowed | Decision::Ask(_) => {
+                    drop(state);
+                    go_on();
+                }
+                Decision::Refused(why) => {
+                    drop(state);
+                    refuse(format!("{} ({why})", shown_url()));
+                }
+            }
+            return;
+        }
         let path = url
             .strip_prefix(ORIGIN)
             .filter(|rest| reach == Reach::Workspace && rest.starts_with('/'))
@@ -592,11 +941,18 @@ impl World {
     }
 }
 
-/// Holds back the requests of a page, frame or worker before it runs.
-fn set_up(connection: &Connection, session: &str, is_page: bool) {
+/// Holds back the requests of a page, frame or worker before it runs. In a
+/// page of the web, only those that open a document.
+fn set_up(connection: &Connection, session: &str, is_page: bool, is_web: bool) {
     let send = |method: &str, params: Value| connection.send(Some(session), method, params);
     // Before a request goes out, and before a page gets its response.
-    let patterns = ["Request", "Response"].map(|stage| json!({"requestStage": stage}));
+    let patterns = ["Request", "Response"].map(|stage| {
+        let mut pattern = json!({"requestStage": stage});
+        if is_web {
+            pattern["resourceType"] = "Document".into();
+        }
+        pattern
+    });
     send("Fetch.enable", json!({"patterns": patterns}));
     send("Target.setAutoAttach", auto_attach());
     for domain in ["Runtime", "Log", "Network"] {
@@ -624,12 +980,37 @@ fn note_down(notes: &mut Vec<String>, note: String) {
 }
 
 impl State {
-    fn add_tab(&mut self, target: String, session: String) {
-        self.last_tab += 1;
-        self.active = self.last_tab;
-        self.owners.insert(session.clone(), self.last_tab);
+    /// Whether a new page is Socium's: one it opened, or one its pages did.
+    fn is_own(&self, info: &Value) -> bool {
+        let opener = info["openerId"].as_str();
+        opener.is_some_and(|opener| self.tabs.iter().any(|tab| tab.target == opener))
+            || (opener.is_none() && self.expects_tab && info["url"] == "about:blank")
+    }
+
+    /// What the user allowed once for the page in `tab`.
+    fn leave_in(&self, tab: Option<u32>) -> Vec<Grant> {
+        self.leave
+            .iter()
+            .filter(|(own, _)| Some(*own) == tab)
+            .map(|(_, grant)| Grant::Site(grant.clone()))
+            .collect()
+    }
+
+    /// The IDs of the frames directly in the page of `session` that run in a
+    /// process of their own.
+    fn frames_of(&self, session: &str) -> Vec<String> {
+        self.frames
+            .values()
+            .filter(|(parent, _)| parent == session)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    fn add_tab(&mut self, number: u32, target: String, session: String) {
+        self.active = number;
+        self.owners.insert(session.clone(), number);
         self.tabs.push(Tab {
-            number: self.last_tab,
+            number,
             target,
             session,
             loading: false,
@@ -672,37 +1053,110 @@ impl Tab {
 /// Runs the actions of one call.
 struct Driver<'a> {
     browser: &'a BrowserControl,
+    slot: Cell<&'a Slot>,
     /// Another one once a navigation needs another browser.
-    connection: RefCell<Connection>,
-    world: &'a World,
+    /// `None` until an action needs one, which may start Chrome.
+    connection: RefCell<Option<Connection>>,
     call: BrowserCall<'a>,
+    /// Sites the user allowed for this call alone.
+    once: RefCell<Vec<SiteGrant>>,
+    progress: RefCell<&'a mut dyn FnMut(AgentProgress)>,
 }
 
-impl Driver<'_> {
+impl<'a> Driver<'a> {
+    /// The pages of the Chrome in use.
+    fn world(&self) -> &'a World {
+        &self.slot.get().world
+    }
+
     fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, ToolError> {
-        let connection = self.connection.borrow().clone();
-        connection
+        self.connect()?
             .call(session, method, params, CALL_PATIENCE, &|| {
+                // A page that waits to go elsewhere does not answer.
+                self.answer_held();
                 self.call.control.is_cancelled()
             })
             .map_err(|err| err.to_string().into())
     }
 
-    /// Changes to the browser that opens pages with `reach`. `false` when it
-    /// is the one that runs.
-    fn change_browser(&self, reach: Reach) -> Result<bool, ToolError> {
-        if self.world.lock().reach == reach {
-            return Ok(false);
+    /// The connection to the Chrome in use, which starts if none runs.
+    fn connect(&self) -> Result<Connection, ToolError> {
+        if let Some(connection) = &*self.connection.borrow() {
+            return Ok(connection.clone());
         }
-        let connection = self.browser.connection(reach, self.call.control)?;
-        self.connection.replace(connection);
-        Ok(true)
+        let reach = match self.is_web() {
+            true => Reach::Web,
+            false => self.world().lock().reach,
+        };
+        let connection = self
+            .browser
+            .connection(self.slot.get(), reach, self.call.control)?;
+        self.connection.replace(Some(connection.clone()));
+        Ok(connection)
+    }
+
+    fn is_web(&self) -> bool {
+        self.world().sites.is_some()
+    }
+
+    /// Changes to the browser that opens pages with `reach`. `true` when it
+    /// had to start anew, which took its tabs.
+    fn change_browser(&self, reach: Reach) -> Result<bool, ToolError> {
+        let web = self.browser.web();
+        let slot = match reach {
+            Reach::Web => {
+                &web.ok_or("The web is off. The user can turn it on with /browser")?
+                    .slot
+            }
+            Reach::Workspace | Reach::Localhost => &self.browser.work,
+        };
+        let had_tabs = {
+            let state = slot.world.lock();
+            state.reach != reach && !state.tabs.is_empty()
+        };
+        let connection = self.browser.connection(slot, reach, self.call.control)?;
+        self.connection.replace(Some(connection));
+        // What the call says about dialogs holds in either browser.
+        let answer = self.world().lock().dialog_answer.take();
+        self.slot.set(slot);
+        self.world().lock().dialog_answer = answer;
+        if let Some(web) = web {
+            web.is_current.store(reach == Reach::Web, Ordering::Release);
+        }
+        Ok(had_tabs)
+    }
+
+    /// Changes to the browser that has tab `number`, if another one does.
+    fn follow_tab(&self, number: Option<u32>) -> Result<(), ToolError> {
+        let has = |world: &World| {
+            let state = world.lock();
+            state
+                .tabs
+                .iter()
+                .any(|tab| Some(tab.number) == number)
+                .then_some(state.reach)
+        };
+        if number.is_none() || has(self.world()).is_some() {
+            return Ok(());
+        }
+        let others = [
+            Some(&self.browser.work),
+            self.browser.web().map(|web| &web.slot),
+        ];
+        match others
+            .into_iter()
+            .flatten()
+            .find_map(|slot| has(&slot.world))
+        {
+            Some(reach) => self.change_browser(reach).map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// The number and session of a tab, the active one unless named.
     fn tab(&self, number: Option<u32>) -> Result<(u32, String), ToolError> {
         let (number, session, is_set_up) = {
-            let mut state = self.world.lock();
+            let mut state = self.world().lock();
             let tab = state.tab(number)?;
             (tab.number, tab.session.clone(), tab.is_set_up)
         };
@@ -711,7 +1165,7 @@ impl Driver<'_> {
             // setup. Chrome itself goes to a URL without waiting for the
             // page, and the page then never shows it.
             self.send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))?;
-            self.world.lock().tab(Some(number))?.is_set_up = true;
+            self.world().lock().tab(Some(number))?.is_set_up = true;
         }
         Ok((number, session))
     }
@@ -719,13 +1173,13 @@ impl Driver<'_> {
     /// Waits until no page loads and nothing was asked for since a moment.
     fn settle(&self) {
         let since = Instant::now();
-        self.world.wait(SETTLE, self.call.control, |state| {
+        self.wait(SETTLE, |state| {
             let last = state.last_activity.map_or(since, |last| last.max(since));
             !state.tabs.iter().any(|tab| tab.loading) && last.elapsed() >= QUIET
         });
     }
 
     fn pause(&self, duration: Duration) {
-        self.world.wait(duration, self.call.control, |_| false);
+        self.wait(duration, |_| false);
     }
 }
