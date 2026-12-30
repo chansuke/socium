@@ -580,6 +580,8 @@ name or ID in the desktop's menu, whatever the case.
 enabled = true
 program = "/usr/bin/chromium"
 local_connect = ["cdn.example.com", "*.example.org"]
+allow_origins = ["https://docs.example.com"]
+deny_origins = ["https://bank.example.com"]
 ```
 
 `enabled` offers the model the `browser` and `browser_files` tools, which open
@@ -592,8 +594,22 @@ hosts, so list only ones you trust. The model cannot open them as pages.
 on `PATH`, leaving out directories in the workspace. See
 [trying web pages](usage.md#trying-web-pages).
 
+`enabled` also allows sites of the web to be turned on, with `/browser` or
+`--browser` for a session ([using websites](usage.md#using-websites)). The model
+reads and operates the sites in `allow_origins` without asking, and those in
+`deny_origins` are refused without asking. An origin is the scheme, the host and
+the port if it is not the usual one, such as `https://example.com`; it covers no
+other host below it. List a site of your own network in `allow_origins` to open
+it: without that, private addresses are refused.
+
+The browser for the web keeps its profile, with the logins you make in it, in
+`$XDG_STATE_HOME/socium/browser-profile` or
+`~/.local/state/socium/browser-profile`. Only your user can read it, but it is not
+encrypted with your desktop's keyring. Remove that directory to forget them.
+One Socium at a time can use it.
+
 A subagent type gets the browser only when its `tools` name `browser` and
-`browser_files`. It then has a Chrome of its own.
+`browser_files`. It then has a Chrome of its own, and no sites of the web.
 
 ## Subagent types
 

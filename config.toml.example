@@ -107,6 +107,12 @@ enabled = false
 # Hosts these pages may connect to as well, such as one that serves fonts.
 # A page can send them what is in the workspace.
 # local_connect = ["cdn.example.com", "*.example.org"]
+# Sites of the web open only after /browser or --browser, in a second Chrome
+# with a profile of Socium's own, and ask one by one. The model reads and
+# operates those in allow_origins without asking; those in deny_origins are
+# refused.
+# allow_origins = ["https://docs.example.com"]
+# deny_origins = ["https://bank.example.com"]
 
 # MCP servers whose tools the model may call. A table has either `command`,
 # a local server started over stdio when Socium starts, or `url`, a remote

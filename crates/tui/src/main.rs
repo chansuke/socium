@@ -168,15 +168,19 @@ async fn main() -> Result<()> {
     let args = args.collect::<Vec<_>>();
     if let [first, rest @ ..] = &args[..]
         && first == "--client-bridge"
-        && (rest.is_empty() || rest == ["--computer"])
+        && rest
+            .iter()
+            .all(|arg| arg == "--computer" || arg == "--browser")
     {
-        return client_bridge::run(!rest.is_empty()).await;
+        let has = |name: &str| rest.iter().any(|arg| arg == name);
+        return client_bridge::run(has("--computer"), has("--browser")).await;
     }
     let cli::Args {
         launch,
         print,
         skip_permissions,
         computer,
+        browser,
     } = match cli::parse(args) {
         Ok(cli::Args {
             launch: Launch::Help,
@@ -209,7 +213,7 @@ async fn main() -> Result<()> {
         Launch::Resume(None) => (SessionStart::New, true),
     };
     if let Some(print) = print {
-        std::process::exit(headless::main(start, print, skip_permissions).await);
+        std::process::exit(headless::main(start, print, skip_permissions, browser).await);
     }
     let mut agent = AgentService::from_current_dir(start).map_err(|err| eyre!(err.to_string()))?;
     if skip_permissions {
@@ -219,8 +223,12 @@ async fn main() -> Result<()> {
         .then(|| agent.set_computer(true))
         .transpose()
         .map_err(|err| eyre!(err.to_string()))?;
+    let web = browser
+        .then(|| agent.set_browser(true))
+        .transpose()
+        .map_err(|err| eyre!(err.to_string()))?;
     let mut app = App::new(agent)?;
-    if let Some(message) = desktop {
+    for message in desktop.into_iter().chain(web) {
         app.push_message(transcript::Speaker::System, message);
     }
     if pick_session {

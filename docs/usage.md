@@ -239,8 +239,36 @@ server on your machine, so a local service without a login is open to the model
 too. Socium's own web client never opens there. Going from the workspace's pages
 to `localhost`, or back, starts the browser anew and closes its tabs.
 
-It opens no other site. To let pages load from another host, list it as
+To let these pages load from another host, list it as
 [`local_connect`](configuration.md#browser).
+
+## Using websites
+
+With the browser enabled, `/browser` lets the model use websites until you type
+`/browser off` or quit. `socium --browser` starts with it on. They open in a
+second Chrome, in a window that you see, or without one where there is no
+display.
+
+- Socium asks before the model reads a site and shows the whole URL, which the
+  site gets. It asks again before the model clicks or types there. Links,
+  redirects, forms and new tabs that lead to another site stop until you answer,
+  and nothing is sent before that. `--dangerously-skip-permissions` does not
+  change this.
+- "Allow once" for reading lasts until the tab goes to another site, and for
+  operating until the end of that call. The session option covers that one site.
+- On a site you let it operate, the model acts as you. It can send a form or buy
+  something without asking again.
+- This Chrome has none of your usual logins. Log in yourself in its window: the
+  model fills in no password. The logins last until you remove
+  [the profile](configuration.md#browser). Between the model's calls, pages go
+  where you lead them without a question, but the model still asks before it
+  reads a new site. Tabs you open yourself stay out of its reach.
+- Frames of other sites, such as payment forms, are gray in screenshots, and the
+  model neither reads nor operates them. It cannot download or upload files, run
+  JavaScript, or open addresses of your own machine or network here.
+
+`socium -p --browser` has no one to ask, so it opens only the sites in
+[`allow_origins`](configuration.md#browser).
 
 ## Desktop control
 

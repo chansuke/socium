@@ -1,7 +1,9 @@
 //! The `browser` tool: a list of actions on pages, run in order.
+use super::leave::needed;
 use super::page::Reading;
 use super::reach::Reach;
-use super::{BROWSER_TOOL_NAME, Driver, ORIGIN, keys};
+use super::{BROWSER_TOOL_NAME, Driver, keys};
+use crate::access::SiteAccess;
 use crate::conversation::{ImageRef, ToolContent, ToolDefinition};
 use crate::tool_error::ToolError;
 use base64::Engine as _;
@@ -111,6 +113,8 @@ pub(super) fn definition() -> ToolDefinition {
          For files of the workspace, choose their directory with browser_files first: the pages have no network, so only files of that directory load. \
          A server on localhost opens by its URL, such as http://localhost:3000/, if the user runs it: one started with run_command is in the sandbox, out of reach. \
          Going from the one to the other starts the browser anew, without its tabs. The result names requests that were refused. \
+         Sites of the web open too if the user turned the web on with /browser, in a second browser; its tabs stay beside the others. \
+         The user is asked about each site, once to read it and again to click or type on it. There, passwords, downloads, javascript_exec and frames of other sites are closed to you; ask the user to log in. \
          When a page misbehaves, read_console and read_network give what happened since you last read them. \
          Actions run in order and stop at the first that fails. Send them together when you know what each will meet. \
          Prefer read_page and refs over screenshots and coordinates; take a screenshot when the look matters. \
@@ -175,9 +179,12 @@ pub(super) fn run(driver: &Driver<'_>) -> Result<ToolContent, ToolError> {
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut failed = None;
-    driver.world.lock().dialog_answer = None;
+    driver.world().lock().dialog_answer = None;
     for (index, action) in input.actions.iter().enumerate() {
-        match driver.perform(action) {
+        match driver
+            .perform(action)
+            .and_then(|done| driver.checked(action, done))
+        {
             Ok((line, image)) => {
                 lines.push(line);
                 images.extend(image);
@@ -196,8 +203,10 @@ pub(super) fn run(driver: &Driver<'_>) -> Result<ToolContent, ToolError> {
             }
         }
     }
+    // A page may have set out only now.
+    driver.answer_held();
     lines.extend(driver.notes());
-    driver.world.lock().dialog_answer = None;
+    driver.world().lock().dialog_answer = None;
     let content = ToolContent::with_images(lines.join("\n"), images);
     Ok(match failed {
         Some(completed) => content.stopped_after(completed),
@@ -225,11 +234,14 @@ impl Driver<'_> {
     fn notes(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Ok((number, session)) = self.tab(None)
-            && let Ok((url, title)) = self.place(&session)
+            && let Ok((url, title)) = self.shown_place(number, &session)
         {
-            lines.push(format!("Tab {number} is at {url}, titled {title:?}."));
+            lines.push(match title {
+                Some(title) => format!("Tab {number} is at {url}, titled {title:?}."),
+                None => format!("Tab {number} is at {url}, which you may not read yet."),
+            });
         }
-        let mut state = self.world.lock();
+        let mut state = self.world().lock();
         let dialogs = std::mem::take(&mut state.dialogs);
         let blocked = std::mem::take(&mut state.blocked);
         if !dialogs.is_empty() {
@@ -242,14 +254,18 @@ impl Driver<'_> {
             }
         }
         if !blocked.is_empty() {
-            let why = match state.reach {
-                Reach::Workspace => "pages have no network",
-                Reach::Localhost => "pages reach only servers on localhost",
-            };
-            lines.push(format!(
-                "Refused, since {why}: {}. The user can allow a host for them with browser.local_connect in config.toml.",
-                blocked.join(", ")
-            ));
+            let blocked = blocked.join(", ");
+            let hint =
+                "The user can allow a host for them with browser.local_connect in config.toml.";
+            lines.push(match state.reach {
+                Reach::Workspace => {
+                    format!("Refused, since pages have no network: {blocked}. {hint}")
+                }
+                Reach::Localhost => format!(
+                    "Refused, since pages reach only servers on localhost: {blocked}. {hint}"
+                ),
+                Reach::Web => format!("The page did not go to: {blocked}."),
+            });
         }
         if let Ok(tab) = state.tab(None) {
             let errors = tab.logs.take_new_errors();
@@ -270,6 +286,85 @@ impl Driver<'_> {
             .map_or(&Value::Null, |index| &history["entries"][index]);
         let text = |field: &str| current[field].as_str().unwrap_or_default().to_string();
         Ok((text("url"), text("title")))
+    }
+
+    /// Where a tab is, as far as the model may know it: of a page it may not
+    /// read, only the site and no title.
+    fn shown_place(
+        &self,
+        number: u32,
+        session: &str,
+    ) -> Result<(String, Option<String>), ToolError> {
+        let (url, title) = self.place(session)?;
+        if self.may_read(number, &url) {
+            return Ok((url, Some(title)));
+        }
+        let site = reqwest::Url::parse(&url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default();
+        Ok((site, None))
+    }
+
+    /// Refuses input to a frame of another site, or to a password field.
+    fn refuse_private_focus(&self, number: u32, session: &str) -> Result<(), ToolError> {
+        let frame = self.world().lock().tab(Some(number))?.target.clone();
+        // In a world of its own, where the page cannot change the answer.
+        let world = self.send(
+            Some(session),
+            "Page.createIsolatedWorld",
+            json!({"frameId": frame}),
+        )?;
+        let answer = self.send(
+            Some(session),
+            "Runtime.evaluate",
+            json!({
+                "expression": FOCUS,
+                "contextId": world["executionContextId"],
+                "returnByValue": true
+            }),
+        )?;
+        match answer["result"]["value"].as_str() {
+            Some("") => Ok(()),
+            Some("password") => Err(PASSWORD.into()),
+            _ => Err(
+                "The focus is in a frame of another site, which does not take your input".into(),
+            ),
+        }
+    }
+
+    fn refuse_password(&self, session: &str, node: i64) -> Result<(), ToolError> {
+        let described = self.send(
+            Some(session),
+            "DOM.describeNode",
+            json!({"backendNodeId": node}),
+        )?;
+        let attributes: Vec<&str> = described["node"]["attributes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let is_password = attributes
+            .chunks(2)
+            .any(|pair| pair[0] == "type" && pair[1..] == ["password"]);
+        if is_password {
+            return Err(PASSWORD.into());
+        }
+        Ok(())
+    }
+
+    /// What `action` gave, unless the page is by now of a site that the model
+    /// may not read, which it may have been read from.
+    fn checked(&self, action: &Action, done: Shown) -> Result<Shown, ToolError> {
+        if !self.is_web() || needed(&action.action) != Some(SiteAccess::Read) {
+            return Ok(done);
+        }
+        let (number, session) = self.tab(action.tab_id)?;
+        let (url, _) = self.place(&session)?;
+        if self.may_read(number, &url) {
+            return Ok(done);
+        }
+        Err("The page went to another site meanwhile, which you may not read yet".into())
     }
 
     fn perform(&self, action: &Action) -> Result<Shown, ToolError> {
@@ -311,7 +406,7 @@ impl Driver<'_> {
                     None => value.as_bool(),
                 })
                 .ok_or_else(|| missing("value, true or false"))?;
-            self.world.lock().dialog_answer = accepts.then(|| super::Acceptance {
+            self.world().lock().dialog_answer = accepts.then(|| super::Acceptance {
                 text: action.text.clone(),
             });
             return done(format!(
@@ -320,24 +415,36 @@ impl Driver<'_> {
             ));
         }
         if let "list_tabs" | "new_tab" = name {
+            self.connect()?;
             if name == "new_tab" {
                 self.new_tab()?;
             }
             return done(self.list_tabs()?);
         }
+        self.follow_tab(action.tab_id)?;
         if name == "navigate" {
             let url = action.url.as_deref().ok_or_else(|| missing("url"))?;
             let is_move = matches!(url, "back" | "forward" | "reload");
+            if is_move {
+                self.connect()?;
+            }
+            let before = self.world().lock().reach;
             let is_new = !is_move && {
-                let reach = Reach::to_open(url).ok_or_else(|| {
-                    format!(
-                        "Only pages of the workspace, at {ORIGIN}/, and servers on localhost open"
-                    )
-                })?;
+                let reach = match Reach::to_open(url) {
+                    Some(reach) => reach,
+                    None => {
+                        self.browser.refuse_never_opened(url)?;
+                        Reach::Web
+                    }
+                };
                 self.change_browser(reach)?
             };
-            // The tab that was named went with the browser before.
-            let (_, session) = self.tab(action.tab_id.filter(|_| !is_new))?;
+            // The tab that was named is in the browser before.
+            let has_changed = self.world().lock().reach != before;
+            let (number, session) = self.tab(action.tab_id.filter(|_| !is_new && !has_changed))?;
+            if !is_move && self.is_web() {
+                self.require(Some(number), url, SiteAccess::Read, "open")?;
+            }
             self.navigate(&session, url)?;
             self.settle();
             return done(format!(
@@ -349,15 +456,41 @@ impl Driver<'_> {
                 }
             ));
         }
+        self.connect()?;
         let (number, session) = self.tab(action.tab_id)?;
         let session = session.as_str();
+        if self.is_web() {
+            if name == "javascript_exec" {
+                return Err("javascript_exec runs only on pages of the workspace and of localhost, not on the web".into());
+            }
+            if let Some(access) = needed(name) {
+                // A page the user sent to another site between calls answers
+                // only once it is there: then its URL is the one that counts.
+                self.send(
+                    Some(session),
+                    "Runtime.evaluate",
+                    json!({"expression": "0"}),
+                )?;
+                let (url, _) = self.place(session)?;
+                if url != "about:blank" {
+                    let doing = match access {
+                        SiteAccess::Read => "read",
+                        SiteAccess::Operate => "click and type on",
+                    };
+                    self.require(Some(number), &url, access, doing)?;
+                }
+            }
+            if matches!(name, "type" | "key" | "hold_key") {
+                self.refuse_private_focus(number, session)?;
+            }
+        }
         match name {
             "read_console" => {
-                let read = self.world.lock().tab(Some(number))?.logs.read_console();
+                let read = self.world().lock().tab(Some(number))?.logs.read_console();
                 done(quoted(&read))
             }
             "read_network" => {
-                let read = self.world.lock().tab(Some(number))?.logs.read_network();
+                let read = self.world().lock().tab(Some(number))?.logs.read_network();
                 done(quoted(&read))
             }
             "javascript_exec" => {
@@ -512,6 +645,9 @@ impl Driver<'_> {
                 };
                 let value = action.value.as_ref().ok_or_else(|| missing("value"))?;
                 let node = self.node(number, r#ref)?;
+                if self.is_web() {
+                    self.refuse_password(session, node)?;
+                }
                 let set = self.call_on(session, node, SET_VALUE, json!([{"value": value}]))?;
                 self.settle();
                 match set.as_str() {
@@ -524,16 +660,16 @@ impl Driver<'_> {
                 done("Waited.".into())
             }
             "switch_tab" => {
-                self.world.lock().active = number;
+                self.world().lock().active = number;
                 done(self.list_tabs()?)
             }
             "close_tab" => {
-                if self.world.lock().tabs.len() == 1 {
+                if self.world().lock().tabs.len() == 1 {
                     return Err("The last tab stays open".into());
                 }
-                let target = self.world.lock().tab(Some(number))?.target.clone();
+                let target = self.world().lock().tab(Some(number))?.target.clone();
                 self.send(None, "Target.closeTarget", json!({"targetId": target}))?;
-                self.world
+                self.world()
                     .wait(super::CALL_PATIENCE, self.call.control, |state| {
                         state.tabs.iter().all(|tab| tab.number != number)
                     });
@@ -544,20 +680,20 @@ impl Driver<'_> {
     }
 
     fn new_tab(&self) -> Result<(), ToolError> {
+        self.world().lock().expects_tab = true;
         let made = self.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target = made["targetId"].as_str().unwrap_or_default();
-        self.world
-            .wait(super::CALL_PATIENCE, self.call.control, |state| {
-                state.tabs.iter().any(|tab| tab.target == target)
-            })
-            .then_some(())
-            .ok_or_else(|| "The new tab did not open".into())
+        self.wait(super::CALL_PATIENCE, |state| {
+            state.tabs.iter().any(|tab| tab.target == target)
+        })
+        .then_some(())
+        .ok_or_else(|| "The new tab did not open".into())
     }
 
     fn list_tabs(&self) -> Result<String, ToolError> {
         let active = self.tab(None)?.0;
         let tabs: Vec<(u32, String)> = {
-            let state = self.world.lock();
+            let state = self.world().lock();
             state
                 .tabs
                 .iter()
@@ -566,9 +702,10 @@ impl Driver<'_> {
         };
         let mut lines = Vec::new();
         for (number, session) in tabs {
-            let (url, title) = self.place(&session)?;
+            let (url, title) = self.shown_place(number, &session)?;
             let mark = if number == active { " (active)" } else { "" };
-            lines.push(format!("- tab {number}{mark}: {url} {title:?}"));
+            let title = title.map_or("(not allowed yet)".into(), |title| format!("{title:?}"));
+            lines.push(format!("- tab {number}{mark}: {url} {title}"));
         }
         Ok(lines.join("\n"))
     }
@@ -613,15 +750,14 @@ impl Driver<'_> {
         let Some(document) = result["loaderId"].as_str() else {
             return Ok(());
         };
-        self.world
-            .wait(super::CALL_PATIENCE, self.call.control, |state| {
-                state
-                    .tabs
-                    .iter()
-                    .any(|tab| tab.session == session && tab.document == document)
-            })
-            .then_some(())
-            .ok_or_else(|| format!("{url} did not open in time").into())
+        self.wait(super::CALL_PATIENCE, |state| {
+            state
+                .tabs
+                .iter()
+                .any(|tab| tab.session == session && tab.document == document)
+        })
+        .then_some(())
+        .ok_or_else(|| format!("{url} did not open in time").into())
     }
 
     /// The value of `script` in the page, as text.
@@ -703,6 +839,7 @@ impl Driver<'_> {
             .images
             .ok_or("This model does not read images. Use read_page")?;
         let mut params = json!({"format": "png"});
+        let mut placed = ((0.0, 0.0), 1.0);
         if let Some([x0, y0, x1, y1]) = region {
             let (width, height) = (x1 - x0, y1 - y0);
             if !(width >= 1.0 && height >= 1.0) {
@@ -718,6 +855,7 @@ impl Driver<'_> {
             let scale = (f64::from(super::VIEWPORT.0) / width)
                 .min(f64::from(super::VIEWPORT.1) / height)
                 .clamp(1.0, 4.0);
+            placed = ((x0, y0), scale);
             params["clip"] = json!({
                 "x": x0 + offset("pageX"),
                 "y": y0 + offset("pageY"),
@@ -726,16 +864,27 @@ impl Driver<'_> {
                 "scale": scale
             });
         }
+        // Before and after, since the page may move meanwhile.
+        let foreign = || match self.is_web() {
+            true => self.foreign_frames(session),
+            false => Ok(Vec::new()),
+        };
+        let mut covered = foreign()?;
         let shot = self.send(Some(session), "Page.captureScreenshot", params)?;
-        let png = base64::engine::general_purpose::STANDARD
+        covered.extend(foreign()?);
+        let mut png = base64::engine::general_purpose::STANDARD
             .decode(shot["data"].as_str().unwrap_or_default())
             .map_err(|err| format!("The screenshot could not be read: {err}"))?;
+        let areas: Vec<_> = covered.iter().filter_map(|frame| frame.area).collect();
+        if !areas.is_empty() {
+            png = super::frames::cover(&png, &areas, placed.0, placed.1)?;
+        }
         Ok(images.save(&png)?)
     }
 
     /// The element called `name` in a tab.
     fn node(&self, tab: u32, name: &str) -> Result<i64, ToolError> {
-        let mut state = self.world.lock();
+        let mut state = self.world().lock();
         let tab = state.tab(Some(tab))?;
         name.trim_matches(['[', ']'])
             .strip_prefix("ref_")
@@ -747,9 +896,26 @@ impl Driver<'_> {
             })
     }
 
+    /// Where in the viewport `target` is, unless a frame of another site is
+    /// there, which would get the input.
+    fn point(&self, tab: u32, session: &str, target: &Target) -> Result<(f64, f64), ToolError> {
+        let point = self.place_of(tab, session, target)?;
+        if self.is_web() {
+            let is_foreign = self.foreign_frames(session)?.iter().any(|frame| {
+                frame.area.is_some_and(|[left, top, right, bottom]| {
+                    (left..=right).contains(&point.0) && (top..=bottom).contains(&point.1)
+                })
+            });
+            if is_foreign {
+                return Err("A frame of another site is there, which does not take your input. Open its page by its URL if you need it".into());
+            }
+        }
+        Ok(point)
+    }
+
     /// Where in the viewport `target` is. An element is scrolled into view
     /// and must not be covered by another.
-    fn point(&self, tab: u32, session: &str, target: &Target) -> Result<(f64, f64), ToolError> {
+    fn place_of(&self, tab: u32, session: &str, target: &Target) -> Result<(f64, f64), ToolError> {
         let name = match target {
             Target::Coordinate { x, y } => {
                 let is_inside = (0.0..f64::from(super::VIEWPORT.0)).contains(x)
@@ -898,6 +1064,24 @@ impl Driver<'_> {
         .map(|_| ())
     }
 }
+
+const PASSWORD: &str = "That is a password field, which you may not fill in. Ask the user to log in in Socium's browser window";
+
+/// Whether keys would go to a password field, or to a frame of another site,
+/// whose document this one cannot see. An empty text for neither.
+const FOCUS: &str = "(() => {
+  let element = document.activeElement;
+  for (;;) {
+    if (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+    else if (element instanceof HTMLIFrameElement || element?.tagName === 'IFRAME' || element?.tagName === 'FRAME') {
+      let inner = null;
+      try { inner = element.contentDocument; } catch {}
+      if (!inner) return 'frame';
+      element = inner.activeElement;
+    } else break;
+  }
+  return element?.tagName === 'INPUT' && element.type === 'password' ? 'password' : '';
+})()";
 
 /// Runs on the element to click with what lies on top there. Gives the
 /// tag of what covers it, or nothing when the click reaches it: through its

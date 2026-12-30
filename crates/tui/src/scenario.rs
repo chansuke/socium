@@ -136,9 +136,28 @@ fn fixture(name: &str) -> App {
             });
             app
         }
+        "site approval" => {
+            let mut app = App::for_test();
+            app.push_message(
+                crate::transcript::Speaker::User,
+                "find the price on the shop's page",
+            );
+            app.apply_progress(AgentProgress::ApprovalRequested {
+                request_id: 1,
+                tool: "browser".into(),
+                summary: "navigate \"https://shop.example/items\"".into(),
+                input: "Why: The model wants to open https://shop.example/items\n\
+                        Permissions: Outside the sandbox, with network. The site gets the URL above. The model sees its pages, with the logins of Socium's own browser profile, and scrolls them"
+                    .into(),
+                requested_by: None,
+                session_option: Some("reading https://shop.example".into()),
+                image: None,
+            });
+            app
+        }
         other => {
             panic!(
-                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\", \"compacted\" or \"desktop approval\""
+                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\", \"compacted\", \"desktop approval\" or \"site approval\""
             )
         }
     }

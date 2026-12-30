@@ -48,6 +48,16 @@ pub(crate) fn config_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<Path
 /// only, so it never depends on the current directory; `None` without
 /// either.
 pub(crate) fn mcp_token_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(state_dir(lookup)?.join("mcp-auth"))
+}
+
+/// Where the browser for the web keeps its profile, with the logins the user
+/// made in it: beside the MCP tokens.
+pub(crate) fn browser_profile_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(state_dir(lookup)?.join("browser-profile"))
+}
+
+fn state_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let state_home = lookup("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -57,7 +67,7 @@ pub(crate) fn mcp_token_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<P
                 .filter(|home| home.is_absolute())
                 .map(|home| home.join(".local/state"))
         })?;
-    Some(state_home.join("socium").join("mcp-auth"))
+    Some(state_home.join("socium"))
 }
 
 /// Public runtime installations the sandbox always mounts read-only. Not

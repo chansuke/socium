@@ -30,7 +30,7 @@ pub(crate) fn browser_for_tests(runtime: &Path) -> Option<BrowserControl> {
     browser_with(&BrowserSettings::default(), runtime)
 }
 
-fn browser_with(settings: &BrowserSettings, runtime: &Path) -> Option<BrowserControl> {
+pub(super) fn browser_with(settings: &BrowserSettings, runtime: &Path) -> Option<BrowserControl> {
     let path = format!(
         "{}:/usr/bin:/opt/google/chrome",
         crate::host::process_env("PATH").unwrap_or_default()
@@ -77,11 +77,13 @@ impl Fixture {
             name,
             BrowserCall {
                 workspace_root: self.workspace.path(),
+                tool_use_id: "call",
                 input: &input,
                 control: &TaskControl::default(),
                 images: sees.then_some(&images),
                 sensitive: &self.sensitive,
             },
+            &mut |_| {},
         )
     }
 
@@ -94,7 +96,7 @@ impl Fixture {
 }
 
 /// The name the model would use for the element on the line with `label`.
-fn reference(page: &str, label: &str) -> Value {
+pub(super) fn reference(page: &str, label: &str) -> Value {
     let line = page
         .lines()
         .find(|line| line.contains(label) && line.contains("[ref_"))
@@ -341,22 +343,25 @@ fn private_files_and_other_addresses_do_not_open() {
 
 /// A server on this machine that answers by path, and counts what it is
 /// asked.
-struct Server {
-    address: String,
-    asked: std::sync::Arc<Mutex<Vec<String>>>,
+pub(super) struct Server {
+    pub(super) address: String,
+    pub(super) asked: std::sync::Arc<Mutex<Vec<String>>>,
+    arrived: std::sync::Arc<Condvar>,
 }
 
 impl Server {
     /// `pages` holds a path, extra header lines and a body for each.
-    fn start(pages: Vec<(&'static str, String, String)>) -> Self {
+    pub(super) fn start(pages: Vec<(&'static str, String, String)>) -> Self {
         use std::io::{BufRead as _, Write as _};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let arrived = std::sync::Arc::new(Condvar::new());
         let (seen, pages) = (asked.clone(), std::sync::Arc::new(pages));
+        let tell = arrived.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let (seen, pages) = (seen.clone(), pages.clone());
+                let (seen, pages, tell) = (seen.clone(), pages.clone(), tell.clone());
                 // Chrome opens connections ahead and leaves them silent.
                 std::thread::spawn(move || {
                     let mut reader = std::io::BufReader::new(stream);
@@ -366,8 +371,10 @@ impl Server {
                     }
                     let path = line.split(' ').nth(1).unwrap_or_default().to_string();
                     while reader.read_line(&mut line).unwrap_or(0) > 2 {}
-                    let page = pages.iter().find(|page| page.0 == path);
+                    let plain = path.split('?').next().unwrap_or_default();
+                    let page = pages.iter().find(|page| page.0 == plain);
                     seen.lock().unwrap().push(path);
+                    tell.notify_all();
                     let (headers, body) = match page {
                         Some((_, headers, body)) => (headers.as_str(), body.as_str()),
                         None => ("", ""),
@@ -385,10 +392,24 @@ impl Server {
                 });
             }
         });
-        Self { address, asked }
+        Self {
+            address,
+            asked,
+            arrived,
+        }
     }
 
-    fn asked(&self) -> usize {
+    /// Whether a request comes within ten seconds, or has come.
+    pub(super) fn is_asked(&self) -> bool {
+        let asked = self.asked.lock().unwrap();
+        let (asked, _) = self
+            .arrived
+            .wait_timeout_while(asked, Duration::from_secs(10), |asked| asked.is_empty())
+            .unwrap();
+        !asked.is_empty()
+    }
+
+    pub(super) fn asked(&self) -> usize {
         self.asked.lock().unwrap().len()
     }
 }
@@ -667,7 +688,7 @@ fn chrome_starts_again_after_it_ended_and_leaves_no_profile() {
             .count()
     };
     assert_eq!(profiles(), 1);
-    *fixture.browser.running.lock().unwrap() = None;
+    *fixture.browser.work.running.lock().unwrap() = None;
     assert_eq!(profiles(), 0);
     let again = fixture.act(open);
     assert!(again.contains("titled \"Home\""), "{again}");

@@ -30,6 +30,26 @@ pub enum Grant {
     /// Seeing and operating this application's windows (ADR 28), as far as
     /// its kind allows.
     App(AppGrant),
+    /// Using the pages of one web site (ADR 27).
+    Site(SiteGrant),
+}
+
+/// A web site as a grant names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteGrant {
+    /// Scheme, host and port, as a browser compares them.
+    pub(crate) origin: String,
+    pub(crate) access: SiteAccess,
+}
+
+/// What the model may do with the pages of a site. Each includes the ones
+/// before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SiteAccess {
+    /// Open, read, scroll and take pictures.
+    Read,
+    /// Click, type and submit as well.
+    Operate,
 }
 
 /// An application as a grant names it.
@@ -53,6 +73,10 @@ impl Grant {
             Grant::Read(paths) => format!("reading {}", paths.join(", ")),
             Grant::McpTool(name) => format!("the MCP tool `{name}`"),
             Grant::App(app) => format!("the application `{}`", app.name()),
+            Grant::Site(site) => match site.access {
+                SiteAccess::Read => format!("reading {}", site.origin),
+                SiteAccess::Operate => format!("reading and operating {}", site.origin),
+            },
         }
     }
 
@@ -65,6 +89,9 @@ impl Grant {
             }
             (Grant::McpTool(granted), Grant::McpTool(name)) => granted == name,
             (Grant::App(granted), Grant::App(app)) => granted == app,
+            (Grant::Site(granted), Grant::Site(site)) => {
+                granted.origin == site.origin && granted.access >= site.access
+            }
             _ => false,
         }
     }

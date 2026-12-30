@@ -7,6 +7,7 @@ pub(crate) enum SlashAction {
     Clear,
     Compact,
     Computer,
+    Browser,
     Model,
     Resume,
     Rename,
@@ -91,6 +92,12 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "computer",
         description: "Let the model use applications on your desktop, asking for each; /computer off ends it",
         action: SlashAction::Computer,
+        takes_argument: true,
+    },
+    SlashCommand {
+        name: "browser",
+        description: "Let the model use websites in a browser of its own, asking for each; /browser off ends it",
+        action: SlashAction::Browser,
         takes_argument: true,
     },
     SlashCommand {
