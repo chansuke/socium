@@ -579,12 +579,17 @@ name or ID in the desktop's menu, whatever the case.
 [browser]
 enabled = true
 program = "/usr/bin/chromium"
+local_connect = ["cdn.example.com", "*.example.org"]
 ```
 
 `enabled` offers the model the `browser` and `browser_files` tools, which open
-the web pages it makes in the workspace. They need Google Chrome or Chromium on
-the host. `program` is its absolute path; without it, Socium looks for one on
-`PATH`, leaving out directories in the workspace. See
+the web pages it makes in the workspace and servers on `localhost`. They need
+Google Chrome or Chromium on the host. `local_connect` names hosts that those
+pages may also connect to, such as one that serves fonts or an API; `*.` stands
+for every host below a domain. A page can send what is in the workspace to these
+hosts, so list only ones you trust. The model cannot open them as pages.
+`program` is the absolute path of the browser; without it, Socium looks for one
+on `PATH`, leaving out directories in the workspace. See
 [trying web pages](usage.md#trying-web-pages).
 
 A subagent type gets the browser only when its `tools` name `browser` and

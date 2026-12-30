@@ -96,12 +96,17 @@ deny_apps = []
 
 [browser]
 # Offers the model a Chrome of its own, on the host, to open, read and operate
-# the web pages it makes in the workspace, without asking. The pages have no
-# network, and the browser has none of your logins. Off unless set to true.
+# the web pages it makes in the workspace and servers on localhost, without
+# asking. Pages of the workspace have no network, and those of localhost reach
+# only this machine. The browser has none of your logins. Off unless set to
+# true.
 enabled = false
 # Google Chrome or Chromium, by its absolute path. Looked for on PATH when
 # left out.
 # program = "/usr/bin/google-chrome-stable"
+# Hosts these pages may connect to as well, such as one that serves fonts.
+# A page can send them what is in the workspace.
+# local_connect = ["cdn.example.com", "*.example.org"]
 
 # MCP servers whose tools the model may call. A table has either `command`,
 # a local server started over stdio when Socium starts, or `url`, a remote

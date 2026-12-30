@@ -128,6 +128,9 @@ pub(crate) struct ComputerSettings {
 pub(crate) struct BrowserSettings {
     /// Chrome or Chromium; looked for on `PATH` when not given.
     pub(crate) program: Option<PathBuf>,
+    /// Hosts that pages may connect to besides their own server, in lower
+    /// case; `*.` stands for every host below a domain.
+    pub(crate) local_connect: Vec<String>,
 }
 
 /// One `[mcp.servers.<name>]` table (ADR 29, ADR 30).
@@ -574,6 +577,22 @@ struct RawBrowser {
     #[serde(default)]
     enabled: bool,
     program: Option<PathBuf>,
+    #[serde(default)]
+    local_connect: Vec<String>,
+}
+
+/// `host` in lower case if it is a name or an IPv4 address, with `*.` before
+/// it at most. A URL, a port or a bare `*` is none.
+fn connect_host(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let name = host.strip_prefix("*.").unwrap_or(&host);
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    name.split('.').all(is_label).then_some(host)
 }
 
 #[derive(Deserialize, Default)]
@@ -971,8 +990,21 @@ impl Settings {
                 program.display()
             ));
         }
+        let local_connect = raw
+            .browser
+            .local_connect
+            .iter()
+            .map(|host| {
+                connect_host(host).ok_or_else(|| {
+                    format!(
+                        "browser.local_connect needs hosts such as cdn.example.com or *.example.com, not '{host}'"
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let browser = raw.browser.enabled.then_some(BrowserSettings {
             program: raw.browser.program,
+            local_connect,
         });
         let mut mcp_servers = Vec::new();
         let mut mcp_disabled = Vec::new();
@@ -1042,11 +1074,15 @@ impl Settings {
             }
             lines.push(line);
         }
-        if self.browser.is_some() {
-            lines.push(
-                "browser.enabled = true: the model opens and operates pages of the workspace in a Chrome without network, on the host, without asking"
-                    .into(),
-            );
+        if let Some(browser) = &self.browser {
+            let mut line = "browser.enabled = true: the model opens and operates pages of the workspace and servers on localhost in a Chrome on the host, without asking".to_string();
+            if !browser.local_connect.is_empty() {
+                line.push_str(&format!(
+                    "; pages also connect to {}",
+                    browser.local_connect.join(", ")
+                ));
+            }
+            lines.push(line);
         }
         for server in &self.mcp_servers {
             lines.push(match &server.transport {
@@ -1808,6 +1844,33 @@ mod tests {
         assert!(on.summary()[0].contains("without asking"));
         let err = Settings::from_toml("[browser]\nprogram = \"chrome\"", None).unwrap_err();
         assert!(err.contains("absolute path"), "{err}");
+    }
+
+    #[test]
+    fn pages_connect_only_to_hosts_named_one_by_one() {
+        let hosts = |hosts: &str| {
+            let toml = format!("[browser]\nenabled = true\nlocal_connect = [{hosts}]");
+            Settings::from_toml(&toml, None).map(|(settings, _)| settings)
+        };
+        let named = hosts(r#""CDN.example.com", "*.example.org", "10.0.0.5""#).unwrap();
+        assert_eq!(
+            named.browser.as_ref().unwrap().local_connect,
+            ["cdn.example.com", "*.example.org", "10.0.0.5"]
+        );
+        assert!(named.summary()[0].contains("*.example.org"));
+        for wrong in [
+            "",
+            "*",
+            "*.",
+            "https://a.b",
+            "a.b:80",
+            "a.b/c",
+            "a, MAP * b",
+            "a.*.b",
+        ] {
+            let err = hosts(&format!("{wrong:?}")).unwrap_err();
+            assert!(err.contains("local_connect"), "{wrong}: {err}");
+        }
     }
 
     #[test]
