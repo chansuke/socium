@@ -222,6 +222,8 @@ does so without asking, in a Chrome that you do not see.
   each time and removed when Socium exits.
 - A page's `confirm` and `prompt` dialogs are dismissed unless the model chose to
   accept them in that call.
+- Looking at a page counts as the check before a turn ends when the page loaded
+  every code file the turn edited, as it is now.
 - The model reads a page as text, so any model can use it. Screenshots go only to
   a model with the `vision` feature, and are kept in the session's directory
   under `.socium/`.

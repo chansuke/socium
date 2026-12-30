@@ -71,6 +71,18 @@ impl TryFrom<TargetFields> for Target {
     }
 }
 
+/// Whether the call `input` looked at a page, not only opened or changed it.
+pub(crate) fn looks_at_a_page(input: &Value) -> bool {
+    input["actions"].as_array().is_some_and(|actions| {
+        actions.iter().any(|action| {
+            matches!(
+                action["action"].as_str(),
+                Some("read_page" | "find" | "get_page_text" | "screenshot" | "zoom")
+            )
+        })
+    })
+}
+
 #[derive(Deserialize)]
 struct Input {
     actions: Vec<Action>,
