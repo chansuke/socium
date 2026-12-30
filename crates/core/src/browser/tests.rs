@@ -27,19 +27,19 @@ struct Fixture {
 
 /// `None` without a Chrome to test with.
 pub(crate) fn browser_for_tests(runtime: &Path) -> Option<BrowserControl> {
+    browser_with(&BrowserSettings::default(), runtime)
+}
+
+fn browser_with(settings: &BrowserSettings, runtime: &Path) -> Option<BrowserControl> {
     let path = format!(
         "{}:/usr/bin:/opt/google/chrome",
         crate::host::process_env("PATH").unwrap_or_default()
     );
-    let browser = BrowserControl::new(
-        &BrowserSettings::default(),
-        Path::new("/nonexistent"),
-        &|name| match name {
-            "PATH" => Some(path.clone()),
-            "XDG_RUNTIME_DIR" => Some(runtime.display().to_string()),
-            _ => None,
-        },
-    );
+    let browser = BrowserControl::new(settings, Path::new("/nonexistent"), &|name| match name {
+        "PATH" => Some(path.clone()),
+        "XDG_RUNTIME_DIR" => Some(runtime.display().to_string()),
+        _ => None,
+    });
     assert!(
         browser.program.is_some() || crate::host::process_env("SOCIUM_REQUIRE_CHROME").is_none(),
         "Chrome is required but was not found"
@@ -50,8 +50,12 @@ pub(crate) fn browser_for_tests(runtime: &Path) -> Option<BrowserControl> {
 impl Fixture {
     /// `None` without a Chrome to test with.
     fn open(files: &[(&str, &str)]) -> Option<Self> {
+        Self::open_with(&BrowserSettings::default(), files)
+    }
+
+    fn open_with(settings: &BrowserSettings, files: &[(&str, &str)]) -> Option<Self> {
         let workspace = tempfile::tempdir().unwrap();
-        let browser = browser_for_tests(&workspace.path().join("run"))?;
+        let browser = browser_with(settings, &workspace.path().join("run"))?;
         for (name, text) in files {
             std::fs::write(workspace.path().join(name), text).unwrap();
         }
@@ -333,6 +337,263 @@ fn private_files_and_other_addresses_do_not_open() {
         let refused = fixture.act(json!([{"action": "navigate", "url": url}]));
         assert!(refused.contains("Only pages of the workspace"), "{refused}");
     }
+}
+
+/// A server on this machine that answers by path, and counts what it is
+/// asked.
+struct Server {
+    address: String,
+    asked: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// `pages` holds a path, extra header lines and a body for each.
+    fn start(pages: Vec<(&'static str, String, String)>) -> Self {
+        use std::io::{BufRead as _, Write as _};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (seen, pages) = (asked.clone(), std::sync::Arc::new(pages));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let (seen, pages) = (seen.clone(), pages.clone());
+                // Chrome opens connections ahead and leaves them silent.
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                    while reader.read_line(&mut line).unwrap_or(0) > 2 {}
+                    let page = pages.iter().find(|page| page.0 == path);
+                    seen.lock().unwrap().push(path);
+                    let (headers, body) = match page {
+                        Some((_, headers, body)) => (headers.as_str(), body.as_str()),
+                        None => ("", ""),
+                    };
+                    let status = match (page, headers.contains("Location")) {
+                        (None, _) => "404 Not Found",
+                        (_, true) => "302 Found",
+                        _ => "200 OK",
+                    };
+                    let _ = write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        Self { address, asked }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+#[test]
+fn a_server_on_localhost_opens_and_nothing_beyond_this_machine() {
+    let api = Server::start(vec![(
+        "/data",
+        "Access-Control-Allow-Origin: *\r\n".into(),
+        "42".into(),
+    )]);
+    let page = format!(
+        "<title>App</title><p id=a></p><p id=b></p><a href=http://workspace.localhost/>Site</a><script>
+fetch('http://{}/data').then(r => r.text(), e => 'no').then(t => a.textContent = 'api ' + t);
+fetch('https://example.com/').then(() => 'reached', () => 'refused').then(t => b.textContent = 'out ' + t);
+</script>",
+        api.address
+    );
+    let app = Server::start(vec![("/", String::new(), page)]);
+    let Some(fixture) = Fixture::open(&[("index.html", "<title>Home</title>")]) else {
+        return;
+    };
+    let local = format!("http://{}/", app.address);
+    fixture.act(json!([{"action": "navigate", "url": HOME}, {"action": "new_tab"}]));
+    let opened = fixture.act(json!([
+        {"action": "navigate", "url": local, "tab_id": 1},
+        {"action": "get_page_text"},
+        {"action": "list_tabs"}
+    ]));
+    assert!(opened.contains("started anew"), "{opened}");
+    assert!(
+        opened.contains("api 42") && opened.contains("out refused"),
+        "{opened}"
+    );
+    assert!(
+        opened.contains("reach only servers on localhost: https://example.com/"),
+        "{opened}"
+    );
+    assert_eq!(opened.matches("- tab ").count(), 1, "{opened}");
+    // The site has another browser, which pages cannot change to.
+    let left = fixture.act(json!([
+        {"action": "javascript_exec", "text": "document.querySelector('a').click()"},
+        {"action": "wait", "duration": 0.3}
+    ]));
+    assert!(
+        left.contains("localhost: http://workspace.localhost/"),
+        "{left}"
+    );
+
+    // Back in the workspace, localhost is out of reach again.
+    let before = (app.asked(), api.asked());
+    let back = fixture.act(json!([
+        {"action": "navigate", "url": HOME},
+        {"action": "javascript_exec", "text": format!("await fetch('{local}').then(() => 'reached', () => 'refused')")},
+        {"action": "javascript_exec", "text": format!("await new Promise(done => {{ const w = new WebSocket('ws://{}/'); w.onerror = () => done('closed'); w.onopen = () => done('opened') }})", app.address)}
+    ]));
+    assert!(back.contains("titled \"Home\""), "{back}");
+    assert!(
+        back.contains("refused") && back.contains("closed") && !back.contains("reached"),
+        "{back}"
+    );
+    assert_eq!((app.asked(), api.asked()), before);
+
+    let none = TcpListener::bind("127.0.0.1:0").unwrap();
+    let free = none.local_addr().unwrap();
+    drop(none);
+    let failed = fixture.act(json!([{"action": "navigate", "url": format!("http://{free}/")}]));
+    assert!(failed.contains("ask the user to start it"), "{failed}");
+}
+
+#[test]
+fn a_page_of_the_workspace_connects_to_a_host_the_user_named_and_no_other() {
+    let api = Server::start(vec![(
+        "/data",
+        "Access-Control-Allow-Origin: *\r\n".into(),
+        "42".into(),
+    )]);
+    let settings = BrowserSettings {
+        local_connect: vec!["127.0.0.1".into()],
+        ..BrowserSettings::default()
+    };
+    let Some(fixture) = Fixture::open_with(&settings, &[("index.html", "<title>Home</title>")])
+    else {
+        return;
+    };
+    let port = api.address.rsplit(':').next().unwrap();
+    let ask = |browser: &str, host: &str| {
+        json!({"action": "javascript_exec", "text": format!(
+            "await fetch('http://{host}:{port}/data').then(r => r.text(), () => 'none').then(t => '{browser} ' + t)"
+        )})
+    };
+    let read = fixture.act(json!([
+        {"action": "navigate", "url": HOME},
+        ask("named", "127.0.0.1"),
+        ask("other", "localhost"),
+    ]));
+    assert!(read.contains("named 42"), "{read}");
+    assert!(read.contains("other none"), "{read}");
+    assert_eq!(api.asked(), 1);
+}
+
+/// Its page has the approval buttons.
+#[test]
+fn the_gateway_of_socium_never_shows() {
+    let gateway = Server::start(vec![(
+        "/",
+        "Socium-Gateway: 1\r\n".into(),
+        "<title>Gateway</title>Allow once".into(),
+    )]);
+    let url = format!("http://{}/", gateway.address);
+    let app = Server::start(vec![
+        ("/away", format!("Location: {url}\r\n"), String::new()),
+        (
+            "/",
+            String::new(),
+            format!("<title>App</title><a href={url}>Go</a><iframe src={url}></iframe>"),
+        ),
+    ]);
+    let Some(fixture) = Fixture::open(&[("index.html", "")]) else {
+        return;
+    };
+    for url in [url.clone(), format!("http://{}/away", app.address)] {
+        let refused = fixture.act(json!([{"action": "navigate", "url": url}]));
+        assert!(refused.contains("did not open"), "{refused}");
+        assert!(refused.contains("Socium's own gateway"), "{refused}");
+    }
+    let page = fixture.act(json!([
+        {"action": "navigate", "url": format!("http://{}/", app.address)},
+        {"action": "read_page", "filter": "all"},
+        {"action": "javascript_exec", "text": "document.querySelector('a').click()"},
+        {"action": "wait", "duration": 0.5},
+        {"action": "read_page", "filter": "all"}
+    ]));
+    assert!(!page.contains("Allow once"), "{page}");
+    assert!(gateway.asked() > 0, "the test asked nothing");
+}
+
+#[test]
+fn the_model_reads_what_a_page_logged_and_asked_for() {
+    let files = [
+        (
+            "index.html",
+            r#"<title>Logs</title><script src=/missing.js></script><script>
+console.log('ready', {n: 1, s: 'x'}, [1, 'two']); console.warn('token=00000000');
+new Worker('/worker.js');
+setTimeout(() => { throw new TypeError('late') }, 0);
+</script>"#,
+        ),
+        ("worker.js", "console.log('from the worker')"),
+    ];
+    let Some(fixture) = Fixture::open(&files) else {
+        return;
+    };
+    let opened = fixture
+        .act(json!([{"action": "navigate", "url": HOME}, {"action": "wait", "duration": 0.5}]));
+    assert!(opened.contains("New errors in the console: 2"), "{opened}");
+    let read = fixture.act(json!([{"action": "read_console"}, {"action": "read_network"}]));
+    for wanted in [
+        "[log] ready {n: 1, s: \"x\"} [1, \"two\"] (http://workspace.localhost/:2)",
+        "[warning] token=[redacted]",
+        "[log] from the worker",
+        "[error] Uncaught TypeError: late",
+        "GET http://workspace.localhost/ 200 text/html",
+        "GET http://workspace.localhost/missing.js 404",
+        "GET http://workspace.localhost/worker.js 200 text/javascript",
+    ] {
+        assert!(read.contains(wanted), "no {wanted} in {read}");
+    }
+    assert!(!read.contains("New errors"), "{read}");
+    let again = fixture.act(json!([{"action": "read_console"}, {"action": "read_network"}]));
+    assert!(
+        again.contains("Nothing new") && again.contains("No new requests"),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_script_gives_its_value_or_says_why_not() {
+    let Some(fixture) = Fixture::open(&[("index.html", "<title>Script</title>")]) else {
+        return;
+    };
+    fixture.act(json!([{"action": "navigate", "url": HOME}]));
+    for (script, wanted) in [
+        ("document.title", "\nScript\n"),
+        ("({a: [1, null]})", "{\"a\":[1,null]}"),
+        ("const n = await Promise.resolve(2); n + 1", "\n3\n"),
+        ("const n = 5; n", "\n5\n"),
+        ("Promise.resolve({b: 1}).then(x => x)", "{\"b\":1}"),
+        ("(async () => 'later')()", "\nlater\n"),
+        ("(async () => { throw new Error('no') })()", "Error: no"),
+        ("document.body", "\nbody\n"),
+        ("undefined", "\nundefined\n"),
+        ("null", "\nnull\n"),
+        ("NaN", "\nNaN\n"),
+        ("nothing.here", "ReferenceError: nothing is not defined"),
+        ("throw 'text'", "The script failed: \"text\""),
+        ("let x = ;", "SyntaxError"),
+    ] {
+        let read = fixture.act(json!([{"action": "javascript_exec", "text": script}]));
+        assert!(read.contains(wanted), "{script}: {read}");
+    }
+    let stopped = fixture.act(json!([{"action": "javascript_exec", "text": "for (;;) {}"}]));
+    assert!(stopped.contains("ran too long"), "{stopped}");
+    let after = fixture.act(json!([{"action": "javascript_exec", "text": "1 + 1"}]));
+    assert!(after.contains("\n2\n"), "{after}");
 }
 
 /// Every way out that the prototype for ADR 27 found, tried by one page.

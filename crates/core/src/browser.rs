@@ -1,6 +1,7 @@
 //! The browser tools of one session (ADR 27): `browser_files` chooses the
 //! workspace directory that pages come from, and `browser` opens, reads and
-//! operates them in a Chrome that cannot reach any network.
+//! operates them in a Chrome that reaches no network, or only servers on
+//! this machine.
 use crate::chrome::{Chrome, Connection, Event};
 use crate::control::TaskControl;
 use crate::conversation::{ToolContent, ToolDefinition};
@@ -9,6 +10,7 @@ use crate::settings::{BrowserSettings, PathPatterns};
 use crate::tool_error::ToolError;
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -17,12 +19,16 @@ use std::time::{Duration, Instant};
 
 mod actions;
 mod keys;
+mod logs;
 mod page;
+mod reach;
 mod site;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub(crate) use actions::looks_at_a_page;
+use logs::{Logs, redact};
+use reach::Reach;
 use site::{FileVersion, ORIGIN, Site};
 
 pub(crate) const BROWSER_TOOL_NAME: &str = "browser";
@@ -96,12 +102,21 @@ pub(crate) struct BrowserControl {
 /// What pages load and which there are. Chrome's events change it.
 #[derive(Default)]
 struct World {
+    /// Hosts that pages may connect to in every browser (`local_connect`).
+    hosts: Vec<String>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct State {
+    /// What the running Chrome was started for.
+    reach: Reach,
+    /// How many were started. One that was stopped may still be heard.
+    starts: u64,
+    /// The tab each session belongs to: a page's own, and those of its
+    /// frames and workers.
+    owners: HashMap<String, u32>,
     site: Option<Site>,
     tabs: Vec<Tab>,
     last_tab: u32,
@@ -139,6 +154,7 @@ struct Tab {
     refs: HashMap<u64, i64>,
     names: HashMap<i64, u64>,
     last_ref: u64,
+    logs: Logs,
 }
 
 struct Running {
@@ -199,7 +215,10 @@ impl BrowserControl {
             path,
             language: env("LANG"),
             runtime_dir,
-            world: Arc::default(),
+            world: Arc::new(World {
+                hosts: settings.local_connect.clone(),
+                ..World::default()
+            }),
             running: Mutex::default(),
         }
     }
@@ -211,7 +230,10 @@ impl BrowserControl {
             path: self.path.clone(),
             language: self.language.clone(),
             runtime_dir: self.runtime_dir.clone(),
-            world: Arc::default(),
+            world: Arc::new(World {
+                hosts: self.world.hosts.clone(),
+                ..World::default()
+            }),
             running: Mutex::default(),
         }
     }
@@ -220,9 +242,11 @@ impl BrowserControl {
         if name == BROWSER_FILES_TOOL_NAME {
             return self.choose_site(call).map(Into::into);
         }
-        let connection = self.connection(call.control)?;
+        let reach = self.world.lock().reach;
+        let connection = self.connection(reach, call.control)?;
         actions::run(&Driver {
-            connection,
+            browser: self,
+            connection: RefCell::new(connection),
             world: &self.world,
             call,
         })
@@ -257,24 +281,26 @@ impl BrowserControl {
         })
     }
 
-    /// The connection to Chrome, started if none runs.
-    fn connection(&self, control: &TaskControl) -> Result<Connection, ToolError> {
+    /// The connection to a Chrome with `reach`, started if none runs. What
+    /// it reaches is fixed when it starts, so another reach takes a new one.
+    fn connection(&self, reach: Reach, control: &TaskControl) -> Result<Connection, ToolError> {
         let mut running = self.running.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(running) = running.as_mut()
+            && self.world.lock().reach == reach
             && running.chrome.is_running()
         {
             return Ok(running.chrome.connection().clone());
         }
         // One that crashed takes its tabs with it.
         *running = None;
-        self.world.forget_tabs();
-        let started = self.start(control)?;
+        self.world.start_over(reach);
+        let started = self.start(reach, control)?;
         let connection = started.chrome.connection().clone();
         *running = Some(started);
         Ok(connection)
     }
 
-    fn start(&self, control: &TaskControl) -> Result<Running, ToolError> {
+    fn start(&self, reach: Reach, control: &TaskControl) -> Result<Running, ToolError> {
         let program = self.program.as_ref().ok_or(
             "Chrome was not found. Install Google Chrome or Chromium, or name it as browser.program in config.toml",
         )?;
@@ -289,12 +315,17 @@ impl BrowserControl {
         .filter_map(|(name, value)| Some((name.to_string(), value?)))
         .collect();
         let world = self.world.clone();
+        let this_start = world.lock().starts;
         let chrome = Chrome::start(
             program,
-            &closed_arguments(),
+            &closed_arguments(&reach.resolver_rules(&self.world.hosts)),
             &env,
             &profile.0,
-            move |connection, event| world.hear(connection, &event),
+            move |connection, event| {
+                if world.lock().starts == this_start {
+                    world.hear(connection, &event);
+                }
+            },
         )
         .map_err(|err| err.to_string())?;
         chrome
@@ -319,13 +350,14 @@ impl BrowserControl {
 }
 
 /// Arguments for a Chrome whose pages reach nothing but what Socium gives
-/// them. Holding requests back over the protocol is not enough: WebSockets,
-/// beacons and prefetches pass it by.
-fn closed_arguments() -> Vec<String> {
+/// them and the hosts `resolver_rules` leave out. Holding requests back over
+/// the protocol is not enough: WebSockets, beacons and prefetches pass it by.
+fn closed_arguments(resolver_rules: &str) -> Vec<String> {
+    let resolver_rules = format!("--host-resolver-rules={resolver_rules}");
     [
         "--headless=new",
-        // No name resolves and no address is connected to.
-        "--host-resolver-rules=MAP * ~NOTFOUND",
+        // No other name resolves and no other address is connected to.
+        &resolver_rules,
         // WebRTC sends to addresses by itself. The similar
         // --force-webrtc-ip-handling-policy does not stop it.
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -337,6 +369,9 @@ fn closed_arguments() -> Vec<String> {
         "--disable-component-extensions-with-background-pages",
         "--disable-component-update",
         "--disable-default-apps",
+        // Chrome would ask before a page connects to a private address, and
+        // without a window that is a no. The rules above decide it here.
+        "--disable-features=LocalNetworkAccessChecks",
         "--disable-extensions",
         "--disable-sync",
         "--mute-audio",
@@ -357,9 +392,13 @@ impl World {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn forget_tabs(&self) {
+    /// Before a Chrome with `reach` starts: the tabs of the last are gone.
+    fn start_over(&self, reach: Reach) {
         let mut state = self.lock();
+        state.reach = reach;
+        state.starts += 1;
         state.tabs.clear();
+        state.owners.clear();
         state.last_activity = None;
     }
 
@@ -397,13 +436,21 @@ impl World {
                 let is_page = info["type"] == "page";
                 set_up(connection, &session, is_page);
                 // Only now, so what an action sends comes after the setup.
+                let mut state = self.lock();
                 if is_page {
-                    self.lock().add_tab(text(&info["targetId"]), session);
+                    state.add_tab(text(&info["targetId"]), session);
+                } else if let Some(owner) = event
+                    .session
+                    .and_then(|parent| state.owners.get(parent).copied())
+                {
+                    state.owners.insert(session, owner);
                 }
             }
             "Target.detachedFromTarget" => {
                 let session = text(&event.params["sessionId"]);
-                self.lock().tabs.retain(|tab| tab.session != session);
+                let mut state = self.lock();
+                state.tabs.retain(|tab| tab.session != session);
+                state.owners.remove(&session);
             }
             "Fetch.requestPaused" => self.answer(connection, event),
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
@@ -445,33 +492,73 @@ impl World {
                 );
                 note_down(&mut self.lock().dialogs, note);
             }
-            _ => return,
+            method => {
+                let session = event.session.unwrap_or_default();
+                let mut state = self.lock();
+                let owner = state.owners.get(session).copied();
+                if let Some(tab) = state.tabs.iter_mut().find(|tab| owner == Some(tab.number)) {
+                    tab.logs.hear(method, event.params);
+                }
+                return;
+            }
         }
         self.changed.notify_all();
     }
 
-    /// Gives a page a file of the site, and refuses any other request.
+    /// Gives a page a file of the site, lets a request to where it may
+    /// connect go on, and refuses any other.
     fn answer(&self, connection: &Connection, event: &Event<'_>) {
         let request = &event.params["requestId"];
         let url = event.params["request"]["url"].as_str().unwrap_or_default();
-        let path = url
-            .strip_prefix(ORIGIN)
-            .filter(|rest| rest.starts_with('/'))
-            .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest));
-        let site = {
+        let (site, reach) = {
             let mut state = self.lock();
             state.last_activity = Some(Instant::now());
-            state.site.clone()
+            (state.site.clone(), state.reach)
         };
-        let Some(path) = path else {
+        let go_on = || {
+            connection.send(
+                event.session,
+                "Fetch.continueRequest",
+                json!({"requestId": request}),
+            );
+        };
+        let refuse = |note: String| {
             connection.send(
                 event.session,
                 "Fetch.failRequest",
                 json!({"requestId": request, "errorReason": "BlockedByClient"}),
             );
-            // Chrome's own parts ask for other schemes.
-            if url.starts_with("http") {
-                note_down(&mut self.lock().blocked, url.chars().take(200).collect());
+            note_down(&mut self.lock().blocked, note);
+        };
+        let shown_url = || redact(&url.chars().take(200).collect::<String>());
+        // A request that was let go comes back with its response.
+        let has_response = ["responseStatusCode", "responseErrorReason"]
+            .iter()
+            .any(|field| !event.params[*field].is_null());
+        if has_response {
+            if reach::is_from_gateway(&event.params["responseHeaders"]) {
+                refuse(format!("{} (Socium's own gateway)", shown_url()));
+            } else {
+                go_on();
+            }
+            return;
+        }
+        let path = url
+            .strip_prefix(ORIGIN)
+            .filter(|rest| reach == Reach::Workspace && rest.starts_with('/'))
+            .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest));
+        let Some(path) = path else {
+            if reach.allows(url, &self.hosts) {
+                go_on();
+            } else if url.starts_with("http") {
+                refuse(shown_url());
+            } else {
+                // Chrome's own parts ask for other schemes.
+                connection.send(
+                    event.session,
+                    "Fetch.failRequest",
+                    json!({"requestId": request, "errorReason": "BlockedByClient"}),
+                );
             }
             return;
         };
@@ -508,8 +595,13 @@ impl World {
 /// Holds back the requests of a page, frame or worker before it runs.
 fn set_up(connection: &Connection, session: &str, is_page: bool) {
     let send = |method: &str, params: Value| connection.send(Some(session), method, params);
-    send("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]}));
+    // Before a request goes out, and before a page gets its response.
+    let patterns = ["Request", "Response"].map(|stage| json!({"requestStage": stage}));
+    send("Fetch.enable", json!({"patterns": patterns}));
     send("Target.setAutoAttach", auto_attach());
+    for domain in ["Runtime", "Log", "Network"] {
+        send(&format!("{domain}.enable"), json!({}));
+    }
     if is_page {
         send("Page.enable", json!({}));
         send("DOM.enable", json!({}));
@@ -535,6 +627,7 @@ impl State {
     fn add_tab(&mut self, target: String, session: String) {
         self.last_tab += 1;
         self.active = self.last_tab;
+        self.owners.insert(session.clone(), self.last_tab);
         self.tabs.push(Tab {
             number: self.last_tab,
             target,
@@ -545,6 +638,7 @@ impl State {
             refs: HashMap::new(),
             names: HashMap::new(),
             last_ref: 0,
+            logs: Logs::default(),
         });
     }
 
@@ -577,18 +671,32 @@ impl Tab {
 
 /// Runs the actions of one call.
 struct Driver<'a> {
-    connection: Connection,
+    browser: &'a BrowserControl,
+    /// Another one once a navigation needs another browser.
+    connection: RefCell<Connection>,
     world: &'a World,
     call: BrowserCall<'a>,
 }
 
 impl Driver<'_> {
     fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, ToolError> {
-        self.connection
+        let connection = self.connection.borrow().clone();
+        connection
             .call(session, method, params, CALL_PATIENCE, &|| {
                 self.call.control.is_cancelled()
             })
             .map_err(|err| err.to_string().into())
+    }
+
+    /// Changes to the browser that opens pages with `reach`. `false` when it
+    /// is the one that runs.
+    fn change_browser(&self, reach: Reach) -> Result<bool, ToolError> {
+        if self.world.lock().reach == reach {
+            return Ok(false);
+        }
+        let connection = self.browser.connection(reach, self.call.control)?;
+        self.connection.replace(connection);
+        Ok(true)
     }
 
     /// The number and session of a tab, the active one unless named.

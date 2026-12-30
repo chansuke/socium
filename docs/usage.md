@@ -228,7 +228,19 @@ does so without asking, in a Chrome that you do not see.
   a model with the `vision` feature, and are kept in the session's directory
   under `.socium/`.
 
-It opens no other site, and no development server on `localhost`.
+- When a page misbehaves, the model can read its console and its requests, and run
+  JavaScript in it. Values that look like tokens or passwords are left out of the
+  console and the requests.
+
+It also opens servers on `localhost`, such as `http://localhost:3000/`, on any
+port and without asking. Start the server yourself: one the model starts runs in
+the sandbox, where the browser cannot reach it. These pages can connect to every
+server on your machine, so a local service without a login is open to the model
+too. Socium's own web client never opens there. Going from the workspace's pages
+to `localhost`, or back, starts the browser anew and closes its tabs.
+
+It opens no other site. To let pages load from another host, list it as
+[`local_connect`](configuration.md#browser).
 
 ## Desktop control
 
