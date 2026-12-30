@@ -304,10 +304,16 @@ mod tests {
     fn fake(script: &str) -> (tempfile::TempDir, Chrome, Receiver<String>) {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("chrome");
+        let path = crate::host::search_path().unwrap();
+        // By its absolute path: a build sandbox has no `/usr/bin/env`.
+        let python = std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .find(|path| path.is_file())
+            .unwrap();
         std::fs::write(
             &program,
             format!(
-                "#!/usr/bin/env python3\n\
+                "#!{}\n\
                  import json, os\n\
                  rest = b''\n\
                  def read():\n    \
@@ -320,12 +326,12 @@ mod tests {
                      return json.loads(one)\n\
                  def write(message):\n    \
                      os.write(4, json.dumps(message).encode() + b'\\0')\n\
-                 {script}\n"
+                 {script}\n",
+                python.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = crate::host::search_path().unwrap();
         let env = [
             ("PATH".to_string(), path.to_string_lossy().into_owned()),
             ("SHOWN".to_string(), "yes".to_string()),
