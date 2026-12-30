@@ -443,22 +443,26 @@ mod tests {
         reason = "the caller takes longer than the limit on purpose"
     )]
     fn time_the_caller_takes_does_not_count_as_waiting() {
+        // It answers only once the caller is done with what took it long.
         let (_dir, chrome, _events) = fake(
-            "import time\n\
-             a = read(); time.sleep(0.5)\n\
+            "a = read(); write({'id': a['id'], 'result': 'up'})\n\
+             a = read(); read()\n\
              write({'id': a['id'], 'result': 'late'})\n\
              read()",
         );
-        let patience = Duration::from_millis(250);
+        let connection = chrome.connection();
+        // Its start does not count either.
+        let up = connection.call(None, "Up", json!({}), PATIENCE, &|| false);
+        assert_eq!(up, Ok(json!("up")));
+        let patience = Duration::from_secs(1);
         let has_asked = std::cell::Cell::new(false);
-        let answer = chrome
-            .connection()
-            .call(None, "One", json!({}), patience, &|| {
-                if !has_asked.replace(true) {
-                    std::thread::sleep(patience * 2);
-                }
-                false
-            });
+        let answer = connection.call(None, "One", json!({}), patience, &|| {
+            if !has_asked.replace(true) {
+                std::thread::sleep(patience + TICK * 2);
+                connection.send(None, "Done", json!({}));
+            }
+            false
+        });
         assert_eq!(answer, Ok(json!("late")));
     }
 
