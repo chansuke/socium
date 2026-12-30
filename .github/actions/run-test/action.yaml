@@ -9,4 +9,6 @@ runs:
       shell: bash
       env:
         RUST_TEST_THREADS: 12
+        # The runner has Chrome, so the browser tests must not be skipped.
+        SOCIUM_REQUIRE_CHROME: 1
       run: ci-shell cargo test --all-targets --all-features
