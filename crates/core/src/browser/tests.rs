@@ -289,5 +289,6 @@ fn chrome_starts_again_after_it_ended_and_leaves_no_profile() {
     assert_eq!(profiles(), 1);
     *fixture.browser.running.lock().unwrap() = None;
     assert_eq!(profiles(), 0);
-    assert!(fixture.act(open).contains("Tab"));
+    let again = fixture.act(open);
+    assert!(again.contains("titled \"Home\""), "{again}");
 }

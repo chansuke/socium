@@ -118,6 +118,10 @@ struct Tab {
     target: String,
     session: String,
     loading: bool,
+    /// Whether its setup is known to be done.
+    is_set_up: bool,
+    /// The load that gave the document shown, as Chrome names it.
+    document: String,
     /// The elements the model was shown, by the number in their name.
     /// Numbers are never used again, so an old name cannot mean another
     /// element.
@@ -366,11 +370,12 @@ impl World {
             "Target.attachedToTarget" => {
                 let info = &event.params["targetInfo"];
                 let session = text(&event.params["sessionId"]);
-                if info["type"] == "page" {
-                    self.lock()
-                        .add_tab(text(&info["targetId"]), session.clone());
+                let is_page = info["type"] == "page";
+                set_up(connection, &session, is_page);
+                // Only now, so what an action sends comes after the setup.
+                if is_page {
+                    self.lock().add_tab(text(&info["targetId"]), session);
                 }
-                set_up(connection, &session, info["type"] == "page");
             }
             "Target.detachedFromTarget" => {
                 let session = text(&event.params["sessionId"]);
@@ -391,6 +396,7 @@ impl World {
                 let frame = &event.params["frame"]["id"];
                 let mut state = self.lock();
                 if let Some(tab) = state.tabs.iter_mut().find(|tab| *frame == tab.target) {
+                    tab.document = text(&event.params["frame"]["loaderId"]);
                     tab.refs.clear();
                     tab.names.clear();
                 }
@@ -503,6 +509,8 @@ impl State {
             target,
             session,
             loading: false,
+            is_set_up: false,
+            document: String::new(),
             refs: HashMap::new(),
             names: HashMap::new(),
             last_ref: 0,
@@ -554,9 +562,19 @@ impl Driver<'_> {
 
     /// The number and session of a tab, the active one unless named.
     fn tab(&self, number: Option<u32>) -> Result<(u32, String), ToolError> {
-        let mut state = self.world.lock();
-        let tab = state.tab(number)?;
-        Ok((tab.number, tab.session.clone()))
+        let (number, session, is_set_up) = {
+            let mut state = self.world.lock();
+            let tab = state.tab(number)?;
+            (tab.number, tab.session.clone(), tab.is_set_up)
+        };
+        if !is_set_up {
+            // The page answers in order, so this answer comes after its
+            // setup. Chrome itself goes to a URL without waiting for the
+            // page, and the page then never shows it.
+            self.send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))?;
+            self.world.lock().tab(Some(number))?.is_set_up = true;
+        }
+        Ok((number, session))
     }
 
     /// Waits until no page loads and nothing was asked for since a moment.
