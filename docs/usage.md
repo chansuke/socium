@@ -220,6 +220,8 @@ does so without asking, in a Chrome that you do not see.
   refused.
 - This Chrome has none of your logins, history or extensions. Its profile is new
   each time and removed when Socium exits.
+- A page's `confirm` and `prompt` dialogs are dismissed unless the model chose to
+  accept them in that call.
 - The model reads a page as text, so any model can use it. Screenshots go only to
   a model with the `vision` feature, and are kept in the session's directory
   under `.socium/`.
