@@ -202,7 +202,11 @@ test("a picture goes only to a client with a token, by a plain name, and is neve
   const get = (path: string, headers: Record<string, string> = { Authorization: `Bearer ${token}` }) =>
     fetch(`${base}/images/${path}`, { headers });
 
-  assert.equal((await get("0a.png", {})).status, 401);
+  const refused = await get("0a.png", {});
+  assert.equal(refused.status, 401);
+  // By this the browser that the model operates knows the gateway.
+  assert.equal(refused.headers.get("socium-gateway"), "1");
+  assert.equal((await fetch(base)).headers.get("socium-gateway"), "1");
   assert.equal((await get("0a.png", { Authorization: "Bearer wrong" })).status, 401);
   const whole = await get("0a.png");
   assert.equal(whole.status, 200);
