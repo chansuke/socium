@@ -251,6 +251,37 @@ fn the_model_chooses_the_answer_to_a_dialog_for_one_call() {
     assert!(later.contains("confirm false"), "{later}");
 }
 
+/// What the stop check of a turn relies on.
+#[test]
+fn a_file_counts_as_shown_only_as_it_was_when_a_page_loaded_it() {
+    let files = [
+        (
+            "index.html",
+            "<title>Home</title><script src=/app.js></script>",
+        ),
+        ("app.js", "1"),
+        ("server.js", "1"),
+    ];
+    let Some(fixture) = Fixture::open(&files) else {
+        return;
+    };
+    let shown = |name: &str| {
+        fixture
+            .browser
+            .has_shown(&fixture.workspace.path().join(name))
+    };
+    assert!(!shown("index.html"));
+    let open = json!([{"action": "navigate", "url": HOME}]);
+    fixture.act(open.clone());
+    assert!(shown("index.html") && shown("./app.js"));
+    assert!(!shown("server.js") && !shown("missing.js") && !shown(""));
+
+    std::fs::write(fixture.workspace.path().join("app.js"), "22").unwrap();
+    assert!(!shown("app.js") && shown("index.html"));
+    fixture.act(open);
+    assert!(shown("app.js"));
+}
+
 #[test]
 fn a_screenshot_goes_only_to_a_model_that_sees() {
     let Some(fixture) = Fixture::open(&[("index.html", PAGE)]) else {

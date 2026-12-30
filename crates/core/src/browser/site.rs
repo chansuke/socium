@@ -2,9 +2,11 @@
 //! directory is the site, and what each URL below it gives (ADR 27).
 use crate::settings::PathPatterns;
 use crate::workspace::resolve_workspace_path;
+use std::fs::Metadata;
 use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The origin the site has. `localhost` names are a secure context, so
 /// pages get the same features as from a real development server.
@@ -29,6 +31,25 @@ pub(super) struct Answer {
     pub(super) status: u16,
     pub(super) content_type: &'static str,
     pub(super) body: Vec<u8>,
+    /// The file the body is from.
+    pub(super) file: Option<(PathBuf, FileVersion)>,
+}
+
+/// Tells a file from the same file after an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileVersion {
+    modified: SystemTime,
+    size: u64,
+}
+
+impl FileVersion {
+    /// `None` for what is no regular file.
+    pub(super) fn of(metadata: Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok().filter(|_| metadata.is_file())?,
+            size: metadata.len(),
+        })
+    }
 }
 
 impl Answer {
@@ -37,6 +58,7 @@ impl Answer {
             status,
             content_type: "text/plain; charset=utf-8",
             body: reason.as_bytes().to_vec(),
+            file: None,
         }
     }
 }
@@ -94,10 +116,11 @@ impl Site {
             return missing();
         }
         match read(&file) {
-            Ok(Some(body)) => Answer {
+            Ok(Some((body, version))) => Answer {
                 status: 200,
                 content_type: content_type(&file),
                 body,
+                file: Some((file, version)),
             },
             Ok(None) => Answer::refusal(413, "Too large, or not a regular file"),
             Err(_) => missing(),
@@ -122,20 +145,23 @@ impl Site {
 }
 
 /// `None` for a file that is too large or is no regular file.
-fn read(file: &Path) -> std::io::Result<Option<Vec<u8>>> {
+fn read(file: &Path) -> std::io::Result<Option<(Vec<u8>, FileVersion)>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         // It was resolved already; a link put in its place is not followed,
         // and a FIFO does not hold up the browser.
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+    // From before it is read, so an edit in between counts as one after it.
+    let Some(version) = FileVersion::of(file.metadata()?) else {
+        return Ok(None);
+    };
+    if version.size > MAX_FILE_BYTES {
         return Ok(None);
     }
     let mut body = Vec::new();
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut body)?;
-    Ok((body.len() as u64 <= MAX_FILE_BYTES).then_some(body))
+    Ok((body.len() as u64 <= MAX_FILE_BYTES).then_some((body, version)))
 }
 
 /// `None` when an escape is broken or the result is not a usable name.

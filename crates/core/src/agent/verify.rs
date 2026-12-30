@@ -186,6 +186,24 @@ impl TurnVerificationTracker {
         }
     }
 
+    /// Called once the model looked at a page. That checks the edits when
+    /// `has_shown` says a page was given every edited code file as it is
+    /// now. A check that failed still has to pass.
+    pub(crate) fn observe_page(&mut self, has_shown: impl Fn(&str) -> bool) {
+        // An empty path stands for edits whose files are not known.
+        let mut code = self
+            .edited_paths
+            .iter()
+            .filter(|path| path.is_empty() || is_code_or_build_path(path))
+            .peekable();
+        if self.standing != Standing::CheckFailed
+            && code.peek().is_some()
+            && code.all(|path| has_shown(path))
+        {
+            self.standing = Standing::Settled;
+        }
+    }
+
     pub(crate) fn check_before_stop(
         &mut self,
         workspace_root: &Path,
@@ -456,6 +474,27 @@ mod tests {
             .check_before_stop(root.path(), None)
             .expect("failing final verification command must reject once");
         assert_eq!(rejection.reason, "last_verification_command_failed");
+    }
+
+    #[test]
+    fn a_page_checks_only_the_code_it_was_given() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("cart.js"), "1\n").unwrap();
+        let after = |edited: &[&str], failed_check: bool, shown: &[&str]| {
+            let mut tracker = TurnVerificationTracker::new();
+            tracker.edited(edited.iter().map(|path| (*path).to_string()).collect());
+            if failed_check {
+                let test = json!({"command": ["pytest"]});
+                observe_run(&mut tracker, root.path(), test, true);
+            }
+            tracker.observe_page(|path| shown.contains(&path));
+            tracker.check_before_stop(root.path(), None).is_none()
+        };
+        assert!(after(&["cart.js", "README.md"], false, &["cart.js"]));
+        assert!(!after(&["cart.js", "server.js"], false, &["cart.js"]));
+        assert!(!after(&["cart.js", ""], false, &["cart.js"]));
+        assert!(!after(&["README.md"], false, &[]));
+        assert!(!after(&["cart.js"], true, &["cart.js"]));
     }
 
     #[test]

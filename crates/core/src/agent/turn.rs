@@ -831,6 +831,13 @@ where
                 Some(run) => verifier.observe_command(run, ctx.workspace_root, failed),
                 None => verifier.observe_tool_call(&tool_name, &input, failed, ctx.subagents),
             }
+            if !failed
+                && tool_name == crate::browser::BROWSER_TOOL_NAME
+                && crate::browser::looks_at_a_page(&input)
+                && let Some(browser) = ctx.browser
+            {
+                verifier.observe_page(|path| browser.has_shown(&ctx.workspace_root.join(path)));
+            }
             if let ContentBlock::ToolResult { content, .. } = &result {
                 on_progress(AgentProgress::ToolCallRecorded(
                     crate::transcript::tool_entry(

@@ -1701,6 +1701,51 @@ async fn a_stop_is_checked_against_what_commands_did_not_that_one_passed() {
 }
 
 #[tokio::test]
+async fn an_edit_is_checked_by_looking_at_the_page_that_loads_it() {
+    let look = json!({"actions": [
+        {"action": "navigate", "url": "http://workspace.localhost/"},
+        {"action": "get_page_text"}
+    ]});
+    let only_open = json!({"actions": [
+        {"action": "navigate", "url": "http://workspace.localhost/"}
+    ]});
+    for (edited, call, is_checked) in [
+        ("page.js", &look, true),
+        ("page.js", &only_open, false),
+        ("server.js", &look, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let Some(browser) = crate::browser::tests::browser_for_tests(runtime.path()) else {
+            return;
+        };
+        std::fs::write(
+            root.path().join("index.html"),
+            "<p>Cart</p><script src=page.js></script>",
+        )
+        .unwrap();
+        for name in ["page.js", "server.js"] {
+            std::fs::write(root.path().join(name), "one\n").unwrap();
+        }
+        let mut replies = vec![
+            Ok(patch_call(edited, "one", "1")),
+            Ok(response(&[("browser_files", json!({"directory": "."}))])),
+            Ok(response(&[("browser", call.clone())])),
+            Ok(text_provider_response("done", None)),
+        ];
+        if !is_checked {
+            replies.push(Ok(text_provider_response("done", None)));
+        }
+        let (mut agent, _) = scripted_agent(root.path(), replies, 1000);
+        agent.browser = Some(Arc::new(browser));
+        agent.tools.extend(crate::browser::tool_definitions());
+        let (reasons, reply) = stop_checks(&mut agent).await;
+        assert_eq!(reasons.is_empty(), is_checked, "{edited}: {reasons:?}");
+        assert_eq!(reply.notices.is_empty(), is_checked, "{:?}", reply.notices);
+    }
+}
+
+#[tokio::test]
 async fn a_check_that_was_not_allowed_is_reported_and_not_asked_for_again() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("lib.rs"), "one\n").unwrap();

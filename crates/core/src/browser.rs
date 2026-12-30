@@ -22,7 +22,8 @@ mod site;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use site::{ORIGIN, Site};
+pub(crate) use actions::looks_at_a_page;
+use site::{FileVersion, ORIGIN, Site};
 
 pub(crate) const BROWSER_TOOL_NAME: &str = "browser";
 pub(crate) const BROWSER_FILES_TOOL_NAME: &str = "browser_files";
@@ -113,6 +114,8 @@ struct State {
     /// How the running call accepts `confirm` and `prompt`. They are
     /// dismissed without one.
     dialog_answer: Option<Acceptance>,
+    /// The workspace files pages were given, as they were then.
+    shown: HashMap<PathBuf, FileVersion>,
 }
 
 struct Acceptance {
@@ -223,6 +226,15 @@ impl BrowserControl {
             world: &self.world,
             call,
         })
+    }
+
+    /// Whether a page was given `file` as it is now.
+    pub(crate) fn has_shown(&self, file: &Path) -> bool {
+        let Ok(file) = file.canonicalize() else {
+            return false;
+        };
+        let now = std::fs::metadata(&file).ok().and_then(FileVersion::of);
+        now.is_some() && self.world.lock().shown.get(&file).copied() == now
     }
 
     fn choose_site(&self, call: BrowserCall<'_>) -> Result<String, ToolError> {
@@ -466,6 +478,9 @@ impl World {
         let (status, content_type, body) = match site {
             Some(site) => {
                 let answer = site.answer(path);
+                if let Some((file, version)) = answer.file {
+                    self.lock().shown.insert(file, version);
+                }
                 (answer.status, answer.content_type, answer.body)
             }
             None => (
