@@ -39,11 +39,36 @@ struct Action {
     value: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "TargetFields")]
 enum Target {
     Ref { r#ref: String },
     Coordinate { x: f64, y: f64 },
+}
+
+/// A target as models write it: many leave out `type`, which the other
+/// fields tell.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetFields {
+    r#type: Option<String>,
+    r#ref: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
+impl TryFrom<TargetFields> for Target {
+    type Error = &'static str;
+
+    fn try_from(fields: TargetFields) -> Result<Self, Self::Error> {
+        match (fields.r#type.as_deref(), fields.r#ref, fields.x, fields.y) {
+            (None | Some("ref"), Some(r#ref), None, None) => Ok(Self::Ref { r#ref }),
+            (None | Some("coordinate"), None, Some(x), Some(y)) => Ok(Self::Coordinate { x, y }),
+            _ => Err(
+                r#"A target is {"type": "ref", "ref": "ref_2"} or {"type": "coordinate", "x": 10, "y": 20}"#,
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,14 +114,14 @@ pub(super) fn definition() -> ToolDefinition {
                                     "left_click", "right_click", "middle_click", "double_click", "triple_click",
                                     "hover", "left_click_drag", "left_mouse_down", "left_mouse_up", "mouse_move",
                                     "scroll", "scroll_to", "type", "key", "hold_key", "form_input", "wait",
-                                    "new_tab", "list_tabs", "switch_tab", "close_tab"
+                                    "on_dialog", "new_tab", "list_tabs", "switch_tab", "close_tab"
                                 ]
                             },
                             "tab_id": {"type": "integer", "description": "The active tab when left out."},
                             "url": {"type": "string", "description": "For navigate: a URL, or back, forward or reload."},
                             "target": target("Where a click, hover, drag end, scroll, scroll_to or form_input goes: a ref, or a point in pixels of the screenshot."),
                             "from": target("Where left_click_drag starts."),
-                            "text": {"type": "string", "description": "What to type; for key and hold_key the keys, such as Enter, ctrl+a or \"Tab Tab\"."},
+                            "text": {"type": "string", "description": "What to type; for key and hold_key the keys, such as Enter, ctrl+a or \"Tab Tab\"; for on_dialog the answer to a prompt."},
                             "modifiers": {"type": "string", "description": "Keys to hold during a click, such as ctrl+shift."},
                             "repeat": {"type": "integer", "description": "How often key presses the keys."},
                             "duration": {"type": "number", "description": "Seconds for wait and hold_key, at most 30."},
@@ -107,7 +132,7 @@ pub(super) fn definition() -> ToolDefinition {
                             "depth": {"type": "integer", "description": "For read_page: how deep to read, 15 when left out."},
                             "ref": {"type": "string", "description": "For read_page: read only this element."},
                             "query": {"type": "string", "description": "For find: words of the element's role or name."},
-                            "value": {"description": "For form_input: text, a number, true or false for a checkbox, or an option of a select."}
+                            "value": {"description": "For form_input: text, a number, true or false for a checkbox, or an option of a select. For on_dialog: true to accept the page's confirm and prompt dialogs in the rest of this call; they are dismissed otherwise."}
                         },
                         "required": ["action"],
                         "additionalProperties": false
@@ -132,6 +157,7 @@ pub(super) fn run(driver: &Driver<'_>) -> Result<ToolContent, ToolError> {
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut failed = None;
+    driver.world.lock().dialog_answer = None;
     for (index, action) in input.actions.iter().enumerate() {
         match driver.perform(action) {
             Ok((line, image)) => {
@@ -153,6 +179,7 @@ pub(super) fn run(driver: &Driver<'_>) -> Result<ToolContent, ToolError> {
         }
     }
     lines.extend(driver.notes());
+    driver.world.lock().dialog_answer = None;
     let content = ToolContent::with_images(lines.join("\n"), images);
     Ok(match failed {
         Some(completed) => content.stopped_after(completed),
@@ -179,6 +206,12 @@ impl Driver<'_> {
         let blocked = std::mem::take(&mut state.blocked);
         if !dialogs.is_empty() {
             lines.push(format!("Dialogs of the page: {}.", dialogs.join("; ")));
+            if dialogs.iter().any(|note| note.ends_with("dismissed")) {
+                lines.push(
+                    "To accept one, put on_dialog with value true before the action that opens it."
+                        .into(),
+                );
+            }
         }
         if !blocked.is_empty() {
             lines.push(format!(
@@ -213,7 +246,15 @@ impl Driver<'_> {
                 .filter(|text| !text.is_empty())
                 .ok_or_else(|| missing("text"))
         };
-        let target = || action.target.as_ref().ok_or_else(|| missing("target"));
+        // Models also write the ref next to the action.
+        let named = action.r#ref.clone().map(|r#ref| Target::Ref { r#ref });
+        let target = || {
+            action
+                .target
+                .as_ref()
+                .or(named.as_ref())
+                .ok_or_else(|| missing("target"))
+        };
         let seconds = || {
             action
                 .duration
@@ -221,6 +262,23 @@ impl Driver<'_> {
                 .map(Duration::from_secs_f64)
                 .ok_or_else(|| missing("duration from 0 to 30 seconds"))
         };
+        if name == "on_dialog" {
+            let accepts = action
+                .value
+                .as_ref()
+                .and_then(|value| match value.as_str() {
+                    Some(text) => text.parse().ok(),
+                    None => value.as_bool(),
+                })
+                .ok_or_else(|| missing("value, true or false"))?;
+            self.world.lock().dialog_answer = accepts.then(|| super::Acceptance {
+                text: action.text.clone(),
+            });
+            return done(format!(
+                "Dialogs are {} in the rest of this call.",
+                if accepts { "accepted" } else { "dismissed" }
+            ));
+        }
         if let "list_tabs" | "new_tab" = name {
             if name == "new_tab" {
                 self.new_tab()?;
@@ -628,10 +686,20 @@ impl Driver<'_> {
     ) -> Result<Option<String>, ToolError> {
         // Chrome answers only after the document was asked for.
         self.send(Some(session), "DOM.getDocument", json!({"depth": 0}))?;
+        // It counts from the top of the document, not of what is in view.
+        let metrics = self.send(Some(session), "Page.getLayoutMetrics", json!({}))?;
+        let scrolled = |axis: &str| {
+            metrics["cssVisualViewport"][axis]
+                .as_f64()
+                .unwrap_or_default()
+        };
         let hit = self.send(
             Some(session),
             "DOM.getNodeForLocation",
-            json!({"x": point.0.floor(), "y": point.1.floor()}),
+            json!({
+                "x": (point.0 + scrolled("pageX")).floor(),
+                "y": (point.1 + scrolled("pageY")).floor()
+            }),
         )?;
         let Some(hit) = hit["backendNodeId"].as_i64() else {
             return Ok(None);

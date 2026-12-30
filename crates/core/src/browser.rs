@@ -20,7 +20,7 @@ mod keys;
 mod page;
 mod site;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use site::{ORIGIN, Site};
 
@@ -110,6 +110,14 @@ struct State {
     /// What to tell the model with the next result.
     blocked: Vec<String>,
     dialogs: Vec<String>,
+    /// How the running call accepts `confirm` and `prompt`. They are
+    /// dismissed without one.
+    dialog_answer: Option<Acceptance>,
+}
+
+struct Acceptance {
+    /// For a prompt; its own default without one.
+    text: Option<String>,
 }
 
 struct Tab {
@@ -224,6 +232,10 @@ impl BrowserControl {
         let site = Site::open(call.workspace_root, directory, call.sensitive)?;
         let has_index = site.answer("/").status == 200;
         self.world.lock().site = Some(site);
+        let directory = match directory {
+            "." | "./" | "" => "the whole workspace",
+            directory => directory,
+        };
         Ok(if has_index {
             format!("{ORIGIN}/ shows {directory}. Open it with the browser tool.")
         } else {
@@ -404,11 +416,15 @@ impl World {
             "Page.javascriptDialogOpening" => {
                 // The page stands still until it is answered.
                 let kind = event.params["type"].as_str().unwrap_or("alert");
-                let accepts = matches!(kind, "alert" | "beforeunload");
+                let (accepts, answer) = match &self.lock().dialog_answer {
+                    Some(answer) => (true, answer.text.clone()),
+                    None => (matches!(kind, "alert" | "beforeunload"), None),
+                };
+                let answer = answer.unwrap_or_else(|| text(&event.params["defaultPrompt"]));
                 connection.send(
                     event.session,
                     "Page.handleJavaScriptDialog",
-                    json!({"accept": accepts}),
+                    json!({"accept": accepts, "promptText": answer}),
                 );
                 let note = format!(
                     "{kind} {:?} was {}",

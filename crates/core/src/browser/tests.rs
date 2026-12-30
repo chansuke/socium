@@ -25,31 +25,33 @@ struct Fixture {
     sensitive: PathPatterns,
 }
 
+/// `None` without a Chrome to test with.
+pub(crate) fn browser_for_tests(runtime: &Path) -> Option<BrowserControl> {
+    let path = format!(
+        "{}:/usr/bin:/opt/google/chrome",
+        crate::host::process_env("PATH").unwrap_or_default()
+    );
+    let browser = BrowserControl::new(
+        &BrowserSettings::default(),
+        Path::new("/nonexistent"),
+        &|name| match name {
+            "PATH" => Some(path.clone()),
+            "XDG_RUNTIME_DIR" => Some(runtime.display().to_string()),
+            _ => None,
+        },
+    );
+    assert!(
+        browser.program.is_some() || crate::host::process_env("SOCIUM_REQUIRE_CHROME").is_none(),
+        "Chrome is required but was not found"
+    );
+    browser.program.is_some().then_some(browser)
+}
+
 impl Fixture {
     /// `None` without a Chrome to test with.
     fn open(files: &[(&str, &str)]) -> Option<Self> {
-        let path = format!(
-            "{}:/usr/bin:/opt/google/chrome",
-            crate::host::process_env("PATH").unwrap_or_default()
-        );
         let workspace = tempfile::tempdir().unwrap();
-        let runtime = workspace.path().join("run");
-        let browser = BrowserControl::new(
-            &BrowserSettings::default(),
-            Path::new("/nonexistent"),
-            &|name| match name {
-                "PATH" => Some(path.clone()),
-                "XDG_RUNTIME_DIR" => Some(runtime.display().to_string()),
-                _ => None,
-            },
-        );
-        if browser.program.is_none() {
-            assert!(
-                crate::host::process_env("SOCIUM_REQUIRE_CHROME").is_none(),
-                "Chrome is required but was not found"
-            );
-            return None;
-        }
+        let browser = browser_for_tests(&workspace.path().join("run"))?;
         for (name, text) in files {
             std::fs::write(workspace.path().join(name), text).unwrap();
         }
@@ -161,6 +163,92 @@ fn a_page_of_the_workspace_is_read_and_operated_by_the_names_it_was_given() {
     assert!(gone.contains("stale"), "{gone}");
     let back = fixture.act(json!([{"action": "navigate", "url": "back"}]));
     assert!(back.contains("予定表"), "{back}");
+}
+
+#[test]
+fn an_element_far_down_the_page_gets_the_click_unless_it_is_covered() {
+    let page = r#"<title>Long</title><div style="height:1500px"></div>
+<button onclick="out.textContent = 'sent'">Send</button>
+<div style="position:relative;height:40px"><button style="position:absolute;inset:0">Under</button><div id=cover style="position:absolute;inset:0;background:#eee"></div></div>
+<iframe style="height:200px" srcdoc="<div style='height:900px'></div><button onclick='this.textContent=`pressed`'>In frame</button>"></iframe>
+<p id=out></p>"#;
+    let Some(fixture) = Fixture::open(&[("index.html", page)]) else {
+        return;
+    };
+    let read = fixture.act(json!([{"action": "navigate", "url": HOME}, {"action": "read_page"}]));
+    let clicked = fixture.act(json!([
+        {"action": "left_click", "target": reference(&read, "\"Send\"")},
+        {"action": "left_click", "target": reference(&read, "\"In frame\"")},
+        {"action": "read_page"}
+    ]));
+    assert!(clicked.contains("sent"), "{clicked}");
+    assert!(clicked.contains("\"pressed\""), "{clicked}");
+    let covered = fixture.act(json!([
+        {"action": "left_click", "target": reference(&read, "\"Under\"")}
+    ]));
+    assert!(covered.contains("covered by div \"#cover\""), "{covered}");
+}
+
+/// Forms a model that does not know Anthropic's tool wrote in a real run.
+#[test]
+fn an_element_can_be_named_in_the_ways_models_write_it() {
+    let Some(fixture) = Fixture::open(&[("index.html", PAGE)]) else {
+        return;
+    };
+    let read = fixture.act(json!([{"action": "navigate", "url": HOME}, {"action": "read_page"}]));
+    let named = |label: &str| reference(&read, label)["ref"].clone();
+    let done = fixture.act(json!([
+        {"action": "form_input", "ref": named("textbox \"Name\""), "value": "A"},
+        {"action": "form_input", "target": {"ref": named("\"Pick\"")}, "value": "two"},
+        {"action": "left_click", "ref": named("\"Save\"")},
+        {"action": "left_click", "target": {"x": 5, "y": 5}},
+        {"action": "get_page_text"}
+    ]));
+    assert!(done.contains("A / two / false / true"), "{done}");
+    for target in [
+        json!({}),
+        json!({"ref": "ref_1", "x": 5, "y": 5}),
+        json!({"type": "coordinate", "ref": "ref_1"}),
+        json!({"x": 5}),
+    ] {
+        let actions = json!({"actions": [{"action": "left_click", "target": target}]});
+        let refused = fixture.call(BROWSER_TOOL_NAME, actions, true).unwrap_err();
+        assert!(refused.to_string().contains("A target is"), "{refused}");
+    }
+}
+
+#[test]
+fn the_model_chooses_the_answer_to_a_dialog_for_one_call() {
+    let page = r#"<title>Ask</title><button onclick="out.textContent = 'confirm ' + confirm('Sure?')">Ask</button>
+<button onclick="out.textContent = 'prompt ' + prompt('Who?', 'nobody')">Who</button><p id=out></p>"#;
+    let Some(fixture) = Fixture::open(&[("index.html", page)]) else {
+        return;
+    };
+    let read = fixture.act(json!([{"action": "navigate", "url": HOME}, {"action": "read_page"}]));
+    let ask = reference(&read, "button \"Ask\"");
+    let who = reference(&read, "button \"Who\"");
+    let click = |target: &Value| json!({"action": "left_click", "target": target});
+    let text = json!({"action": "get_page_text"});
+
+    let refused = fixture.act(json!([click(&ask), text]));
+    assert!(refused.contains("confirm false"), "{refused}");
+    assert!(refused.contains("on_dialog"), "{refused}");
+
+    let accept = json!({"action": "on_dialog", "value": true});
+    let accepted = fixture.act(json!([accept, click(&ask), text, click(&who), text]));
+    assert!(accepted.contains("confirm true"), "{accepted}");
+    assert!(
+        accepted.contains("confirm \"Sure?\" was accepted"),
+        "{accepted}"
+    );
+    assert!(accepted.contains("prompt nobody"), "{accepted}");
+    // A real model quoted the value.
+    let named = json!({"action": "on_dialog", "value": "true", "text": "花子"});
+    let named = fixture.act(json!([named, click(&who), text]));
+    assert!(named.contains("prompt 花子"), "{named}");
+
+    let later = fixture.act(json!([click(&ask), text]));
+    assert!(later.contains("confirm false"), "{later}");
 }
 
 #[test]
