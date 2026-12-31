@@ -237,11 +237,25 @@ jobs:
         if: always()
         uses: ./.github/actions/remove-sandbox-permission
 
+  # Run the ownership model on every revision, including cached build results.
+  formal:
+    name: Browser ownership (TLA+)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Model-check attached tab ownership
+        run: bash verification/tlaplus/check.sh
+
   # The required check. GitHub counts a skipped job as passed, so this one
   # always runs and says itself whether the others passed.
   check:
     name: Format, Lint and Test
-    needs: [plan, lint, test, evals, package, release]
+    needs: [plan, lint, test, evals, package, release, formal]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -254,7 +268,7 @@ jobs:
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           jq -e --arg before "$PASSED_BEFORE" --arg push "$PUSH" '
-            .plan.result == "success" and
+            .plan.result == "success" and .formal.result == "success" and
             ($before == "true" or (
               ([.lint, .test, .evals, .package] | all(.result == "success")) and
               (.release.result == (if $push == "true" then "success" else "skipped" end))

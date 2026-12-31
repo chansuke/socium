@@ -24,7 +24,10 @@ nix build .#checked
 `.#checked` is the package without optimization, built only when its tests pass
 in the Nix sandbox. `.#default` is the release package and runs no tests.
 
-CI does not run a check again for files it already passed on main or in the
+The [attached browser ownership model](verification/tlaplus/README.md) is
+checked with TLC on every CI run, including runs that can reuse build results.
+
+Other CI jobs do not run a check again for files they already passed on main or in the
 same pull request. To run it anyway, remove the `result-` cache on the
 repository's Actions page.
 
