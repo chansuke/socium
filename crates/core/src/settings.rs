@@ -123,6 +123,41 @@ pub(crate) struct ComputerSettings {
     pub(crate) deny_apps: Vec<String>,
 }
 
+/// Whose Chrome opens sites of the web (ADR 27).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserProfile {
+    /// One of Socium's own, with only the logins the user makes in it.
+    #[default]
+    Isolated,
+    /// The one the user runs, with their logins and extensions.
+    Attached,
+}
+
+/// What `/browser` and `--browser` ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserSwitch {
+    Off,
+    /// With the profile of `browser.profile`.
+    On,
+    With(BrowserProfile),
+}
+
+impl BrowserSwitch {
+    /// What to type for each.
+    pub const NAMES: &str = "on, off, isolated or attached";
+
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "off" => Self::Off,
+            "on" => Self::On,
+            "isolated" => Self::With(BrowserProfile::Isolated),
+            "attached" => Self::With(BrowserProfile::Attached),
+            _ => return None,
+        })
+    }
+}
+
 /// `[browser]` in config.toml (ADR 27).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BrowserSettings {
@@ -131,6 +166,8 @@ pub(crate) struct BrowserSettings {
     /// Hosts that pages may connect to besides their own server, in lower
     /// case; `*.` stands for every host below a domain.
     pub(crate) local_connect: Vec<String>,
+    /// Whose Chrome opens sites of the web.
+    pub(crate) profile: BrowserProfile,
     /// Origins of the web that the model uses without asking.
     pub(crate) allow_origins: Vec<String>,
     /// Origins of the web that are refused without asking.
@@ -583,6 +620,8 @@ struct RawBrowser {
     program: Option<PathBuf>,
     #[serde(default)]
     local_connect: Vec<String>,
+    #[serde(default)]
+    profile: BrowserProfile,
     #[serde(default)]
     allow_origins: Vec<String>,
     #[serde(default)]
@@ -1040,6 +1079,7 @@ impl Settings {
         let browser = raw.browser.enabled.then_some(BrowserSettings {
             program: raw.browser.program,
             local_connect,
+            profile: raw.browser.profile,
             allow_origins,
             deny_origins,
         });
@@ -1118,6 +1158,9 @@ impl Settings {
                     "; pages also connect to {}",
                     browser.local_connect.join(", ")
                 ));
+            }
+            if browser.profile == BrowserProfile::Attached {
+                line.push_str("; /browser uses your own Chrome, with your logins");
             }
             if !browser.allow_origins.is_empty() {
                 line.push_str(&format!(
@@ -1914,6 +1957,37 @@ mod tests {
             let err = hosts(&format!("{wrong:?}")).unwrap_err();
             assert!(err.contains("local_connect"), "{wrong}: {err}");
         }
+    }
+
+    #[test]
+    fn the_users_own_chrome_is_used_only_when_named() {
+        let read = |profile: &str| {
+            Settings::from_toml(&format!("[browser]\nenabled = true\n{profile}"), None)
+                .map(|(settings, _)| settings)
+        };
+        let usual = read("").unwrap();
+        assert_eq!(
+            usual.browser.as_ref().unwrap().profile,
+            BrowserProfile::Isolated
+        );
+        assert!(!usual.summary()[0].contains("your own Chrome"));
+        let attached = read("profile = \"attached\"").unwrap();
+        assert_eq!(
+            attached.browser.as_ref().unwrap().profile,
+            BrowserProfile::Attached
+        );
+        assert!(attached.summary()[0].contains("your own Chrome"));
+        assert!(read("profile = \"mine\"").is_err());
+        for (name, switch) in [
+            ("attached", BrowserSwitch::With(BrowserProfile::Attached)),
+            ("isolated", BrowserSwitch::With(BrowserProfile::Isolated)),
+            ("on", BrowserSwitch::On),
+            ("off", BrowserSwitch::Off),
+        ] {
+            assert_eq!(BrowserSwitch::named(name), Some(switch));
+            assert!(BrowserSwitch::NAMES.contains(name));
+        }
+        assert_eq!(BrowserSwitch::named("Attached "), None);
     }
 
     #[test]

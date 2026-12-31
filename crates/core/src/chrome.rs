@@ -1,6 +1,7 @@
-//! A Chrome that Socium starts and drives over a pipe with the Chrome
-//! DevTools Protocol (ADR 27). This module knows how to start one, call a
-//! method and hear events; what the model may do with it is decided above.
+//! A Chrome that Socium drives with the Chrome DevTools Protocol (ADR 27):
+//! one it starts, over a pipe, or the user's own, over a WebSocket. This
+//! module knows how to reach one, call a method and hear events; what the
+//! model may do with it is decided above.
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead as _, BufReader, PipeReader, PipeWriter, Write as _};
@@ -11,6 +12,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+mod attached;
+pub(crate) use attached::Attached;
 
 /// The descriptors `--remote-debugging-pipe` reads commands from and writes
 /// messages to.
@@ -23,6 +27,8 @@ const TICK: Duration = Duration::from_millis(50);
 pub(crate) enum ChromeError {
     #[error("Chrome could not be started: {0}")]
     Start(String),
+    #[error("The user's Chrome could not be used: {0}")]
+    Attach(String),
     #[error("Chrome has ended")]
     Ended,
     #[error("Chrome did not answer {0} in time")]
@@ -47,8 +53,29 @@ pub(crate) struct Event<'a> {
 pub(crate) struct Connection(Arc<Shared>);
 
 struct Shared {
-    writer: Mutex<PipeWriter>,
+    writer: Mutex<Wire>,
     pending: Mutex<Pending>,
+}
+
+/// How messages go to Chrome.
+enum Wire {
+    /// Each ends with a zero byte.
+    Pipe(PipeWriter),
+    Socket(Box<tungstenite::WebSocket<std::net::TcpStream>>),
+}
+
+impl Wire {
+    /// `false` when Chrome is gone.
+    fn send(&mut self, message: String) -> bool {
+        match self {
+            Self::Pipe(pipe) => {
+                let mut bytes = message.into_bytes();
+                bytes.push(0);
+                pipe.write_all(&bytes).is_ok()
+            }
+            Self::Socket(socket) => socket.send(tungstenite::Message::text(message)).is_ok(),
+        }
+    }
 }
 
 /// The calls that wait for an answer.
@@ -65,6 +92,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Connection {
+    fn over(wire: Wire) -> Self {
+        Self(Arc::new(Shared {
+            writer: Mutex::new(wire),
+            pending: Mutex::default(),
+        }))
+    }
+
     /// Calls `method` and waits for its result, at most `patience`. While it
     /// waits, `is_cancelled` runs again and again. It may take its time, such
     /// as to ask the user, which does not count.
@@ -127,9 +161,7 @@ impl Connection {
         if let Some(session) = session {
             message["sessionId"] = session.into();
         }
-        let mut bytes = message.to_string().into_bytes();
-        bytes.push(0);
-        if lock(&self.0.writer).write_all(&bytes).is_err() {
+        if !lock(&self.0.writer).send(message.to_string()) {
             lock(&self.0.pending).waiting.remove(&id);
             return Err(ChromeError::Ended);
         }
@@ -153,10 +185,33 @@ impl Connection {
         let _ = waiting.send(result);
     }
 
+    /// Gives a message of Chrome to the call or the handler it is for.
+    fn take_in(&self, message: &[u8], on_event: &mut dyn FnMut(&Connection, Event<'_>)) {
+        let Ok(mut message) = serde_json::from_slice::<Value>(message) else {
+            return;
+        };
+        if let Some(id) = message["id"].as_u64() {
+            self.answer(id, &mut message);
+        } else if let Some(method) = message["method"].as_str() {
+            on_event(
+                self,
+                Event {
+                    method,
+                    params: &message["params"],
+                    session: message["sessionId"].as_str(),
+                },
+            );
+        }
+    }
+
     fn end(&self) {
         let mut pending = lock(&self.0.pending);
         pending.ended = true;
         pending.waiting.clear();
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        lock(&self.0.pending).ended
     }
 }
 
@@ -177,21 +232,7 @@ fn listen(
         if bytes.last() == Some(&0) {
             bytes.pop();
         }
-        let Ok(mut message) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        if let Some(id) = message["id"].as_u64() {
-            connection.answer(id, &mut message);
-        } else if let Some(method) = message["method"].as_str() {
-            on_event(
-                connection,
-                Event {
-                    method,
-                    params: &message["params"],
-                    session: message["sessionId"].as_str(),
-                },
-            );
-        }
+        connection.take_in(&bytes, on_event);
     }
     connection.end();
 }
@@ -251,10 +292,7 @@ impl Chrome {
         // Only Chrome holds these ends now, so its end closes the pipe.
         drop((commands, reports));
 
-        let connection = Connection(Arc::new(Shared {
-            writer: Mutex::new(writer),
-            pending: Mutex::default(),
-        }));
+        let connection = Connection::over(Wire::Pipe(writer));
         let listener = connection.clone();
         std::thread::spawn(move || listen(&listener, messages, &mut on_event));
         Ok(Self { child, connection })
@@ -314,7 +352,6 @@ fn above_standard(fd: OwnedFd) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -322,18 +359,16 @@ mod tests {
     /// `read()` and `write(message)`.
     fn fake(script: &str) -> (tempfile::TempDir, Chrome, Receiver<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("chrome");
+        let script_file = dir.path().join("chrome.py");
         let path = crate::host::search_path().unwrap();
-        // By its absolute path: a build sandbox has no `/usr/bin/env`.
         let python = std::env::split_paths(&path)
             .map(|dir| dir.join("python3"))
             .find(|path| path.is_file())
             .unwrap();
         std::fs::write(
-            &program,
+            &script_file,
             format!(
-                "#!{}\n\
-                 import json, os\n\
+                "import json, os\n\
                  rest = b''\n\
                  def read():\n    \
                      global rest\n    \
@@ -345,18 +380,19 @@ mod tests {
                      return json.loads(one)\n\
                  def write(message):\n    \
                      os.write(4, json.dumps(message).encode() + b'\\0')\n\
-                 {script}\n",
-                python.display()
+                 {script}\n"
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let arguments = [script_file.display().to_string()];
         let env = [
             ("PATH".to_string(), path.to_string_lossy().into_owned()),
             ("SHOWN".to_string(), "yes".to_string()),
         ];
         let (heard, events) = channel();
-        let chrome = Chrome::start(&program, &[], &env, dir.path(), move |_, event| {
+        // Python reads the script. Run by itself, a file just written is busy
+        // while another test starts a program.
+        let chrome = Chrome::start(&python, &arguments, &env, dir.path(), move |_, event| {
             let _ = heard.send(format!("{} {}", event.method, event.params));
         })
         .unwrap();

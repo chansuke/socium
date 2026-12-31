@@ -680,6 +680,9 @@ impl Driver<'_> {
     }
 
     fn new_tab(&self) -> Result<(), ToolError> {
+        if self.is_web() && self.browser.web().is_some_and(super::Web::is_attached) {
+            return super::attached::open_tab(self.world(), &self.connect()?, self.call.control);
+        }
         self.world().lock().expects_tab = true;
         let made = self.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target = made["targetId"].as_str().unwrap_or_default();

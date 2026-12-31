@@ -15,7 +15,10 @@ use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
 };
-use socium_core::{AgentService, ApprovalMode, ContextMetrics, providers::TokenUsage};
+use socium_core::{
+    AgentService, ApprovalMode, BrowserProfile, BrowserSwitch, ContextMetrics,
+    providers::TokenUsage,
+};
 use std::{
     env,
     path::PathBuf,
@@ -751,12 +754,17 @@ impl App {
             }
             SlashAction::Browser => {
                 let agent = self.agent_mut()?;
-                let message = match argument.as_deref() {
-                    None | Some("on") => agent.set_browser(true),
-                    Some("off") => agent.set_browser(false),
-                    Some(other) => Ok(format!(
-                        "/browser takes on or off, not '{other}'. The web is {}",
-                        if agent.browser_enabled() { "on" } else { "off" }
+                let wanted = argument.as_deref().unwrap_or("on");
+                let message = match BrowserSwitch::named(wanted) {
+                    Some(switch) => agent.set_browser(switch),
+                    None => Ok(format!(
+                        "/browser takes {}, not '{wanted}'. The web is {}",
+                        BrowserSwitch::NAMES,
+                        match agent.browser_profile() {
+                            Some(BrowserProfile::Isolated) => "on",
+                            Some(BrowserProfile::Attached) => "on, in your own Chrome",
+                            None => "off",
+                        }
                     )),
                 }
                 .unwrap_or_else(|err| format!("The web stays as it was: {err}"));

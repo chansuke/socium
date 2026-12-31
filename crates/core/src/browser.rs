@@ -3,12 +3,12 @@
 //! operates them in a Chrome that reaches no network, or only servers on
 //! this machine.
 use crate::access::{Grant, SiteAccess, SiteGrant};
-use crate::chrome::{Chrome, Connection, Event};
+use crate::chrome::{Attached, Chrome, Connection, Event};
 use crate::control::TaskControl;
 use crate::conversation::{ToolContent, ToolDefinition};
 use crate::images::ImageStore;
 use crate::progress::AgentProgress;
-use crate::settings::{BrowserSettings, PathPatterns};
+use crate::settings::{BrowserProfile, BrowserSettings, PathPatterns};
 use crate::tool_error::ToolError;
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod actions;
+mod attached;
 mod frames;
 mod keys;
 mod leave;
@@ -63,6 +64,7 @@ const QUIET: Duration = Duration::from_millis(150);
 const TICK: Duration = Duration::from_millis(50);
 /// Most notes of one kind that are kept for the next result.
 const MAX_NOTES: usize = 20;
+const NO_DOWNLOADS: &str = "a download, which is not possible here";
 
 pub(crate) fn is_browser_tool(name: &str) -> bool {
     matches!(name, BROWSER_TOOL_NAME | BROWSER_FILES_TOOL_NAME)
@@ -193,16 +195,41 @@ struct Tab {
     logs: Logs,
 }
 
-struct Running {
-    // Before the profile, so Chrome has ended when that is given up.
-    chrome: Chrome,
-    profile: Profile,
+enum Running {
+    /// One that Socium started.
+    Started {
+        // Before the profile, so Chrome has ended when that is given up.
+        chrome: Chrome,
+        profile: Profile,
+    },
+    /// The user's own, which goes on without Socium.
+    Attached(Attached),
+}
+
+impl Running {
+    fn connection(&self) -> &Connection {
+        match self {
+            Self::Started { chrome, .. } => chrome.connection(),
+            Self::Attached(attached) => attached.connection(),
+        }
+    }
+
+    fn is_running(&mut self) -> bool {
+        match self {
+            Self::Started { chrome, .. } => chrome.is_running(),
+            Self::Attached(attached) => !attached.connection().has_ended(),
+        }
+    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if matches!(self.profile, Profile::Kept { .. }) {
-            self.chrome.close(CLOSE_PATIENCE);
+        if let Self::Started {
+            chrome,
+            profile: Profile::Kept { .. },
+        } = self
+        {
+            chrome.close(CLOSE_PATIENCE);
         }
     }
 }
@@ -292,9 +319,13 @@ struct Web {
     slot: Slot,
     /// Its own profile; `None` without a home directory.
     profile: Option<PathBuf>,
+    /// Where the user's own Chrome keeps its data.
+    data_dirs: Vec<PathBuf>,
     display: Vec<(String, String)>,
-    /// Whether the user turned it on for this session.
-    is_on: AtomicBool,
+    /// The one to use unless the user names another.
+    preferred: BrowserProfile,
+    /// Whose Chrome the user turned on for this session, if any.
+    used: Mutex<Option<BrowserProfile>>,
     /// Whether the model used it last.
     is_current: AtomicBool,
     #[cfg(test)]
@@ -327,12 +358,22 @@ impl Web {
                 running: Mutex::default(),
             },
             profile: crate::host::browser_profile_dir(env),
+            data_dirs: crate::host::chrome_data_dirs(env),
             display,
-            is_on: AtomicBool::new(false),
+            preferred: settings.profile,
+            used: Mutex::default(),
             is_current: AtomicBool::new(false),
             #[cfg(test)]
             arguments: Vec::new(),
         }
+    }
+
+    fn used(&self) -> Option<BrowserProfile> {
+        *self.used.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn is_attached(&self) -> bool {
+        self.used() == Some(BrowserProfile::Attached)
     }
 
     fn arguments(&self) -> Vec<String> {
@@ -346,7 +387,7 @@ impl Web {
             "--hide-crash-restore-bubble",
             "--disable-sync",
             "--password-store=basic",
-            // A page made ahead would be of a site nobody was asked about.
+            // Also refused page by page, which is all the user's Chrome gets.
             "--disable-features=Prerender2",
         ]
         .map(String::from)
@@ -400,15 +441,21 @@ impl BrowserControl {
         }
     }
 
-    /// Whether the user has the web on.
-    pub(crate) fn has_web(&self) -> bool {
-        self.web().is_some()
+    /// Whose Chrome opens the web, if the user has it on.
+    pub(crate) fn web_profile(&self) -> Option<BrowserProfile> {
+        self.web.as_ref()?.used()
+    }
+
+    /// The one for the web unless the user names another.
+    pub(crate) fn preferred_profile(&self) -> BrowserProfile {
+        self.web
+            .as_ref()
+            .map(|web| web.preferred)
+            .unwrap_or_default()
     }
 
     fn web(&self) -> Option<&Web> {
-        self.web
-            .as_ref()
-            .filter(|web| web.is_on.load(Ordering::Acquire))
+        self.web.as_ref().filter(|web| web.used().is_some())
     }
 
     /// Refuses a URL that no answer of the user would open, before a window
@@ -432,16 +479,26 @@ impl BrowserControl {
         }
     }
 
-    /// Lets the model use the web, or closes its Chrome.
-    pub(crate) fn set_web(&self, on: bool) -> Result<(), String> {
+    /// Lets the model use the web in the Chrome of `profile`, or ends it. A
+    /// Chrome of another profile that ran for it closes, or is let go when
+    /// it is the user's.
+    pub(crate) fn set_web(&self, profile: Option<BrowserProfile>) -> Result<(), String> {
         let Some(web) = &self.web else {
             return Err("this agent has no browser for the web".into());
         };
-        if on && web.profile.is_none() {
-            return Err("neither XDG_STATE_HOME nor HOME says where its profile goes".into());
+        let has_place = match profile {
+            None => true,
+            Some(BrowserProfile::Isolated) => web.profile.is_some(),
+            Some(BrowserProfile::Attached) => !web.data_dirs.is_empty(),
+        };
+        if !has_place {
+            return Err("HOME does not say where the profile is".into());
         }
-        web.is_on.store(on, Ordering::Release);
-        if !on {
+        let before = std::mem::replace(
+            &mut *web.used.lock().unwrap_or_else(|err| err.into_inner()),
+            profile,
+        );
+        if before.is_some() && before != profile {
             web.is_current.store(false, Ordering::Release);
             *web.slot
                 .running
@@ -531,15 +588,26 @@ impl BrowserControl {
         let mut running = slot.running.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(running) = running.as_mut()
             && slot.world.lock().reach == reach
-            && running.chrome.is_running()
+            && running.is_running()
         {
-            return Ok(running.chrome.connection().clone());
+            let connection = running.connection().clone();
+            // The user may have closed every tab of Socium in their Chrome.
+            if matches!(running, Running::Attached(_)) && slot.world.lock().tabs.is_empty() {
+                attached::open_tab(&slot.world, &connection, control)?;
+            }
+            return Ok(connection);
         }
         // One that crashed takes its tabs with it.
         *running = None;
         slot.world.start_over(reach);
-        let started = self.start(&slot.world, reach, control)?;
-        let connection = started.chrome.connection().clone();
+        let users = self
+            .web()
+            .filter(|web| reach == Reach::Web && web.is_attached());
+        let started = match users {
+            Some(web) => attached::attach(&slot.world, &web.data_dirs, control)?,
+            None => self.start(&slot.world, reach, control)?,
+        };
+        let connection = started.connection().clone();
         *running = Some(started);
         Ok(connection)
     }
@@ -593,15 +661,18 @@ impl BrowserControl {
             },
         )
         .map_err(|err| err.to_string())?;
-        let running = Running { chrome, profile };
+        let running = Running::Started { chrome, profile };
         // Files a page sends stay out: nothing here looks at them.
         let no_downloads = json!({"behavior": "deny"});
+        let watch = match web {
+            Some(_) => auto_attach_pages(),
+            None => auto_attach(),
+        };
         for (method, params) in [
             ("Browser.setDownloadBehavior", no_downloads),
-            ("Target.setAutoAttach", auto_attach()),
+            ("Target.setAutoAttach", watch),
         ] {
             running
-                .chrome
                 .connection()
                 .call(None, method, params, START_PATIENCE, &|| {
                     control.is_cancelled()
@@ -663,6 +734,14 @@ fn closed_arguments(resolver_rules: &str) -> Vec<String> {
 /// Every new page, frame and worker waits until it is set up.
 fn auto_attach() -> Value {
     json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
+}
+
+/// The same for a whole browser of the web, whose extensions and workers are
+/// not Socium's. A page reports its own frames and workers.
+fn auto_attach_pages() -> Value {
+    let mut params = auto_attach();
+    params["filter"] = json!([{"type": "page"}]);
+    params
 }
 
 impl World {
@@ -782,6 +861,15 @@ impl World {
                         .retain(|(tab, grant)| *tab != number || grant.origin == origin);
                 }
             }
+            "Page.downloadWillBegin" if self.sites.is_some() => {
+                // One that asked no server, such as of a blob.
+                connection.send(
+                    None,
+                    "Browser.cancelDownload",
+                    json!({"guid": event.params["guid"]}),
+                );
+                note_down(&mut self.lock().blocked, NO_DOWNLOADS.into());
+            }
             "Page.javascriptDialogOpening" => {
                 // The page stands still until it is answered.
                 let kind = event.params["type"].as_str().unwrap_or("alert");
@@ -848,6 +936,16 @@ impl World {
         if has_response {
             if reach::is_from_gateway(&event.params["responseHeaders"]) {
                 refuse(format!("{} (Socium's own gateway)", shown_url()));
+            } else if self.sites.is_some() && attached::is_download(event.params) {
+                // In the user's Chrome, only this keeps it out of theirs. The
+                // page before it stays.
+                connection.send(
+                    event.session,
+                    "Fetch.failRequest",
+                    json!({"requestId": request, "errorReason": "Aborted"}),
+                );
+                let note = format!("{} ({NO_DOWNLOADS})", shown_url());
+                note_down(&mut self.lock().blocked, note);
             } else {
                 go_on();
             }
@@ -961,6 +1059,10 @@ fn set_up(connection: &Connection, session: &str, is_page: bool, is_web: bool) {
     if is_page {
         send("Page.enable", json!({}));
         send("DOM.enable", json!({}));
+        if is_web {
+            // A page made ahead would be of a site nobody was asked about.
+            send("Page.setPrerenderingAllowed", json!({"isAllowed": false}));
+        }
         send(
             "Emulation.setDeviceMetricsOverride",
             json!({"width": VIEWPORT.0, "height": VIEWPORT.1, "deviceScaleFactor": 1, "mobile": false}),

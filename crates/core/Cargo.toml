@@ -19,6 +19,7 @@ serde_json = "1.0.149"
 thiserror = "2"
 tokio = { version = "1", features = ["time", "macros", "sync", "rt", "net", "io-util"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 x11rb = { version = "0.14", features = ["composite", "randr", "res", "shape", "xinput", "xtest"] }
 
 [target.'cfg(unix)'.dependencies]

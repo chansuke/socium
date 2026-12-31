@@ -580,6 +580,7 @@ name or ID in the desktop's menu, whatever the case.
 enabled = true
 program = "/usr/bin/chromium"
 local_connect = ["cdn.example.com", "*.example.org"]
+profile = "isolated"
 allow_origins = ["https://docs.example.com"]
 deny_origins = ["https://bank.example.com"]
 ```
@@ -602,7 +603,13 @@ the port if it is not the usual one, such as `https://example.com`; it covers no
 other host below it. List a site of your own network in `allow_origins` to open
 it: without that, private addresses are refused.
 
-The browser for the web keeps its profile, with the logins you make in it, in
+`profile` says which Chrome `/browser` and `--browser` use for the web:
+`"isolated"`, the default, is one of Socium's own, and `"attached"` is the one
+you run, with your logins ([your own Chrome](usage.md#your-own-chrome)). Socium
+finds yours by its usual directory, `google-chrome` or `chromium` in
+`$XDG_CONFIG_HOME` or `~/.config`.
+
+The isolated browser keeps its profile, with the logins you make in it, in
 `$XDG_STATE_HOME/socium/browser-profile` or
 `~/.local/state/socium/browser-profile`. Only your user can read it, but it is not
 encrypted with your desktop's keyring. Remove that directory to forget them.

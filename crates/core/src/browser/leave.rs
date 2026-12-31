@@ -106,13 +106,18 @@ impl Driver<'_> {
             )
             .into());
         }
+        let is_attached = self.browser.web().is_some_and(super::Web::is_attached);
+        let logins = match is_attached {
+            true => "in your own Chrome, with your logins there",
+            false => "with the logins of Socium's own browser profile",
+        };
         let permissions = match grant.access {
-            SiteAccess::Read => {
-                "Outside the sandbox, with network. The site gets the URL above. The model sees its pages, with the logins of Socium's own browser profile, and scrolls them"
-            }
-            SiteAccess::Operate => {
-                "Outside the sandbox, with network. The model clicks and types on the pages as you, with the logins of Socium's own browser profile. It may send, buy or change things there without asking again"
-            }
+            SiteAccess::Read => format!(
+                "Outside the sandbox, with network. The site gets the URL above. The model sees its pages, {logins}, and scrolls them"
+            ),
+            SiteAccess::Operate => format!(
+                "Outside the sandbox, with network. The model clicks and types on the pages as you, {logins}. It may send, buy or change things there without asking again"
+            ),
         };
         let request = json!({
             "workspace": self.call.workspace_root,

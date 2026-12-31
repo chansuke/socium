@@ -11,8 +11,10 @@ fn origin(name: &str, server: &Server) -> String {
 }
 
 struct Fixture {
-    dir: tempfile::TempDir,
     browser: BrowserControl,
+    /// The one the user runs, when Socium uses it.
+    user: Option<Chrome>,
+    dir: tempfile::TempDir,
     control: TaskControl,
     /// How the user answers, first to last; nobody is there without any.
     answers: RefCell<Vec<ApprovalAnswer>>,
@@ -20,6 +22,7 @@ struct Fixture {
 }
 
 use ApprovalAnswer::{AllowForSession, AllowOnce, Deny};
+use BrowserProfile::{Attached, Isolated};
 
 impl Fixture {
     /// `None` without a Chrome to test with.
@@ -28,6 +31,14 @@ impl Fixture {
     }
 
     fn open_with(settings: BrowserSettings, servers: &[&Server]) -> Option<Self> {
+        Self::open_as(Isolated, settings, servers)
+    }
+
+    fn open_as(
+        profile: BrowserProfile,
+        settings: BrowserSettings,
+        servers: &[&Server],
+    ) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let mut browser = browser_with(&settings, &dir.path().join("run"))?;
         let web = browser.web.as_mut().unwrap();
@@ -40,10 +51,17 @@ impl Fixture {
             "--host-resolver-rules=MAP *.test 127.0.0.1".into(),
             format!("--ip-address-space-overrides={}", public.join(",")),
         ];
-        browser.set_web(true).unwrap();
+        let user = (profile == Attached).then(|| {
+            let data_dir = dir.path().join("config/google-chrome");
+            web.data_dirs = vec![data_dir.clone()];
+            let arguments = web.arguments.clone();
+            users_chrome(browser.program.as_ref().unwrap(), &data_dir, arguments)
+        });
+        browser.set_web(Some(profile)).unwrap();
         let control = TaskControl::default();
         control.enable_interactive_approval();
         Some(Self {
+            user,
             dir,
             browser,
             control,
@@ -96,6 +114,61 @@ impl Fixture {
     fn asked(&self) -> String {
         self.asked.borrow().join("\n")
     }
+
+    /// What the user does in their Chrome.
+    fn as_user(&self, session: Option<&str>, method: &str, params: Value) -> Value {
+        let user = self.user.as_ref().unwrap().connection();
+        user.call(session, method, params, CALL_PATIENCE, &|| false)
+            .unwrap()
+    }
+
+    /// Opens a tab as the user and returns its session.
+    fn open_as_user(&self, url: &str) -> String {
+        let made = self.as_user(None, "Target.createTarget", json!({"url": url}));
+        let attach = json!({"targetId": made["targetId"], "flatten": true});
+        self.as_user(None, "Target.attachToTarget", attach)["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn run_as_user(&self, session: &str, script: &str) -> Value {
+        let run = json!({"expression": script, "awaitPromise": true, "userGesture": true});
+        self.as_user(Some(session), "Runtime.evaluate", run)["result"]["value"].clone()
+    }
+}
+
+/// A Chrome that takes connections without asking, as one started for it
+/// does. The test speaks to it over its pipe, as the user would by hand.
+fn users_chrome(program: &Path, data_dir: &Path, mut arguments: Vec<String>) -> Chrome {
+    std::fs::create_dir_all(data_dir).unwrap();
+    arguments.extend(
+        [
+            "--headless=new",
+            "--no-first-run",
+            "--password-store=basic",
+            "--remote-debugging-port=0",
+            "about:blank",
+        ]
+        .map(String::from),
+    );
+    let env = [("HOME".to_string(), data_dir.display().to_string())];
+    let chrome = Chrome::start(program, &arguments, &env, data_dir, |_, _| {}).unwrap();
+    // It answers once it is up, and by then has written its port or soon does.
+    let version = |patience| {
+        chrome
+            .connection()
+            .call(None, "Browser.getVersion", json!({}), patience, &|| false)
+    };
+    version(START_PATIENCE).unwrap();
+    let until = Instant::now() + START_PATIENCE;
+    while !std::fs::read_to_string(data_dir.join("DevToolsActivePort"))
+        .is_ok_and(|text| text.contains("/devtools/browser/"))
+    {
+        assert!(Instant::now() < until, "no port was opened");
+        version(START_PATIENCE).unwrap();
+    }
+    chrome
 }
 
 fn page(path: &'static str, body: &str) -> (&'static str, String, String) {
@@ -108,6 +181,15 @@ fn open(url: impl std::fmt::Display) -> Value {
 
 #[test]
 fn no_site_gets_a_request_before_the_user_allows_it() {
+    no_request_goes_out_before_leave(Isolated);
+}
+
+#[test]
+fn no_site_gets_a_request_from_the_users_chrome_before_they_allow_it() {
+    no_request_goes_out_before_leave(Attached);
+}
+
+fn no_request_goes_out_before_leave(profile: BrowserProfile) {
     let other = Server::start(vec![page("/x", "<title>Other</title>arrived")]);
     let there = format!("{}/x", origin("other", &other));
     let ways = format!(
@@ -131,7 +213,8 @@ fn no_site_gets_a_request_before_the_user_allows_it() {
             ),
         ),
     ]);
-    let Some(fixture) = Fixture::open(&[&other, &shop]) else {
+    let settings = BrowserSettings::default();
+    let Some(fixture) = Fixture::open_as(profile, settings, &[&other, &shop]) else {
         return;
     };
     let home = origin("shop", &shop);
@@ -407,7 +490,7 @@ fn the_settings_decide_without_the_user() {
     assert!(unknown.contains("no one can answer here"), "{unknown}");
     assert_eq!(bad.asked(), 0);
 
-    fixture.browser.set_web(false).unwrap();
+    fixture.browser.set_web(None).unwrap();
     let off = fixture.act(&[], json!([open(origin("shop", &shop))]));
     assert!(off.contains("turn the web on with /browser"), "{off}");
 }
@@ -450,7 +533,6 @@ fn a_tab_of_the_user_is_left_alone() {
         .unwrap()
         .as_ref()
         .unwrap()
-        .chrome
         .connection()
         .clone();
     let url = origin("mail", &mail);
@@ -491,15 +573,172 @@ fn a_login_lasts_and_one_socium_uses_the_profile_at_a_time() {
     let taken = Profile::kept(&profile).err().unwrap().to_string();
     assert!(taken.contains("another Socium uses it"), "{taken}");
 
-    fixture.browser.set_web(false).unwrap();
+    fixture.browser.set_web(None).unwrap();
     drop(Profile::kept(&profile).unwrap());
-    fixture.browser.set_web(true).unwrap();
+    fixture.browser.set_web(Some(Isolated)).unwrap();
     let back = fixture.act(&[], json!([open(&home), {"action": "get_page_text"}]));
     assert!(back.contains("cookie who=me"), "{back}");
 
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o755)).unwrap();
     let open_to_all = Profile::kept(&profile).err().unwrap().to_string();
     assert!(open_to_all.contains("chmod 700"), "{open_to_all}");
+}
+
+#[test]
+fn the_users_chrome_lends_its_logins_and_keeps_its_tabs() {
+    let mail = Server::start(vec![
+        page("/", "<title>Mail</title>private"),
+        page("/next", "<title>Next</title>private"),
+    ]);
+    let shop = Server::start(vec![
+        (
+            "/in",
+            "Set-Cookie: who=me; Max-Age=9999\r\n".into(),
+            "<title>In</title>".into(),
+        ),
+        page(
+            "/",
+            "<title>Shop</title><p id=who></p><script>who.textContent = 'cookie ' + document.cookie</script>",
+        ),
+    ]);
+    let settings = BrowserSettings::default();
+    let Some(fixture) = Fixture::open_as(Attached, settings, &[&mail, &shop]) else {
+        return;
+    };
+    let home = origin("shop", &shop);
+    let inbox = fixture.open_as_user(&origin("mail", &mail));
+    fixture.open_as_user(&format!("{home}/in"));
+    assert!(mail.is_asked() && shop.is_asked());
+
+    let read = fixture.act(
+        &[AllowForSession],
+        json!([open(&home), {"action": "get_page_text"}, {"action": "list_tabs"}]),
+    );
+    assert!(read.contains("cookie who=me"), "{read}");
+    assert!(
+        fixture
+            .asked()
+            .contains("in your own Chrome, with your logins")
+    );
+    assert_eq!(read.matches("- tab ").count(), 1, "{read}");
+    assert!(!read.contains("mail."), "{read}");
+
+    // The user's pages go on as before, and what they open is theirs.
+    let next = "Boolean(window.open('/next'))";
+    assert_eq!(fixture.run_as_user(&inbox, next), true);
+    assert!(mail.is_asked_for("/next"), "the user's new tab stood still");
+    let tabs = fixture.act(&[], json!([{"action": "new_tab"}]));
+    assert_eq!(tabs.matches("- tab ").count(), 2, "{tabs}");
+    assert!(!tabs.contains("mail."), "{tabs}");
+
+    // Without Socium's tabs, the next call gets a new one.
+    let targets = fixture.as_user(None, "Target.getTargets", json!({}));
+    let own: Vec<String> = {
+        let state = fixture.browser.web().unwrap().slot.world.lock();
+        state.tabs.iter().map(|tab| tab.target.clone()).collect()
+    };
+    for target in &own {
+        fixture.as_user(None, "Target.closeTarget", json!({"targetId": target}));
+    }
+    // Chrome also lists parts of its own window.
+    let count = |targets: &Value| {
+        let all = targets["targetInfos"].as_array().unwrap();
+        all.iter().filter(|one| one["type"] == "page").count()
+    };
+    let world = fixture.browser.web().unwrap().slot.world.clone();
+    assert!(world.wait(CALL_PATIENCE, &fixture.control, |state| {
+        state.tabs.is_empty()
+    }));
+    let back = fixture.act(&[], json!([open(&home), {"action": "get_page_text"}]));
+    assert!(back.contains("cookie who=me"), "{back}");
+
+    // Socium lets go, and nothing of the user's Chrome ends with it.
+    fixture.browser.set_web(None).unwrap();
+    let after = fixture.as_user(None, "Target.getTargets", json!({}));
+    assert_eq!(count(&after), count(&targets) - 1, "{after}");
+    let later = "Boolean(window.open('/next?later'))";
+    assert_eq!(fixture.run_as_user(&inbox, later), true);
+    assert!(mail.is_asked_for("/next?later"), "their Chrome stood still");
+}
+
+#[test]
+fn only_what_the_user_downloads_reaches_their_disk() {
+    let file = |path| {
+        (
+            path,
+            "Content-Disposition: attachment; filename=got.txt\r\n".to_string(),
+            "data".to_string(),
+        )
+    };
+    let shop = Server::start(vec![
+        page(
+            "/",
+            "<title>Shop</title><a href=/file>File</a> <a href=/page download=page.txt>Attribute</a>
+             <a id=blob download=blob.txt>Blob</a>
+             <script>blob.href = URL.createObjectURL(new Blob(['x'.repeat(9000000)]))</script>",
+        ),
+        page("/page", "<title>Page</title>"),
+        file("/file"),
+        file("/users"),
+    ]);
+    let settings = BrowserSettings::default();
+    let Some(fixture) = Fixture::open_as(Attached, settings, &[&shop]) else {
+        return;
+    };
+    let downloads = fixture.dir.path().join("Downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    // Where a Chrome without a window saves, which is otherwise nowhere.
+    let save = json!({"behavior": "allow", "downloadPath": downloads});
+    fixture.as_user(None, "Browser.setDownloadBehavior", save);
+    let home = origin("shop", &shop);
+    let page = fixture.act(
+        &[AllowForSession],
+        json!([open(&home), {"action": "read_page"}]),
+    );
+    let mut answers = vec![AllowForSession];
+    for label in ["\"File\"", "\"Attribute\"", "\"Blob\""] {
+        let done = fixture.act(
+            &std::mem::take(&mut answers),
+            json!([
+                {"action": "left_click", "target": reference(&page, label)},
+                {"action": "wait", "duration": 0.5}
+            ]),
+        );
+        assert!(done.contains("a download, which"), "{label}: {done}");
+        assert!(done.contains("titled \"Shop\""), "{label}: {done}");
+    }
+    assert!(shop.is_asked_for("/file"));
+
+    fixture.open_as_user(&format!("{home}/users"));
+    assert!(shop.is_asked_for("/users"));
+    let saved = || -> Vec<String> {
+        std::fs::read_dir(&downloads)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let until = Instant::now() + CALL_PATIENCE;
+    while saved() != ["got.txt"] && Instant::now() < until {
+        fixture.as_user(None, "Browser.getVersion", json!({}));
+    }
+    assert_eq!(saved(), ["got.txt"]);
+}
+
+#[test]
+fn the_users_chrome_is_named_when_it_cannot_be_reached() {
+    let settings = BrowserSettings::default();
+    let Some(mut fixture) = Fixture::open_as(Isolated, settings, &[]) else {
+        return;
+    };
+    let empty = fixture.dir.path().join("config/google-chrome");
+    fixture.browser.web.as_mut().unwrap().data_dirs = vec![empty];
+    fixture.browser.set_web(Some(Attached)).unwrap();
+    let refused = fixture.act(&[], json!([open("https://shop.example/")]));
+    assert!(
+        refused.contains("chrome://inspect/#remote-debugging"),
+        "{refused}"
+    );
 }
 
 #[test]

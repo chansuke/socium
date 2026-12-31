@@ -79,7 +79,7 @@ pub(crate) async fn run(computer: bool, browser: bool) -> color_eyre::Result<()>
         eprintln!("{}", agent.set_computer(true)?);
     }
     if browser {
-        eprintln!("{}", agent.set_browser(true)?);
+        eprintln!("{}", agent.set_browser(socium_core::BrowserSwitch::On)?);
     }
     agent.task_control().enable_interactive_approval();
     agent.task_control().enable_approval_images();
