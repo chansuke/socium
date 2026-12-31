@@ -127,6 +127,9 @@ pub(crate) struct ModelFeatures {
     /// The model is trained on its provider's computer tool, which is sent
     /// in place of Socium's own on the anthropic and openai-responses wires.
     pub(crate) computer_use: bool,
+    /// The model is trained on Anthropic's browser tool, which is sent in
+    /// place of Socium's own on the anthropic wire.
+    pub(crate) browser_use: bool,
 }
 
 impl ModelFeatures {
@@ -140,6 +143,7 @@ impl ModelFeatures {
         reasoning_content: false,
         vision: true,
         computer_use: true,
+        browser_use: true,
     };
 
     fn parse(names: &[String]) -> Result<Self, String> {
@@ -154,9 +158,10 @@ impl ModelFeatures {
                 "reasoning_content" => &mut features.reasoning_content,
                 "vision" => &mut features.vision,
                 "computer_use" => &mut features.computer_use,
+                "browser_use" => &mut features.browser_use,
                 other => {
                     return Err(format!(
-                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, reasoning_content, vision, or computer_use"
+                        "unknown feature '{other}'; expected adaptive_thinking, effort, eager_input_streaming, anthropic_text_editor, prompt_caching, reasoning_content, vision, computer_use, or browser_use"
                     ));
                 }
             };
@@ -197,9 +202,10 @@ impl ModelConfig {
             provider: BUILTIN_PROVIDER.to_string(),
             id: id.to_string(),
             description: None,
-            // Older models refuse the toolset; Socium's own tool suits all.
+            // Older models refuse the toolsets; Socium's own tools suit all.
             features: ModelFeatures {
                 computer_use: false,
+                browser_use: false,
                 ..ModelFeatures::ALL
             },
             context_window: None,

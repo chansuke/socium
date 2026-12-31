@@ -155,9 +155,26 @@ fn fixture(name: &str) -> App {
             });
             app
         }
+        "upload approval" => {
+            let mut app = App::for_test();
+            app.push_message(crate::transcript::Speaker::User, "send my list to the shop");
+            app.apply_progress(AgentProgress::ApprovalRequested {
+                request_id: 1,
+                tool: "browser".into(),
+                summary: "file_upload \"list.csv\"".into(),
+                input: "Why: The model wants to give list.csv to the page https://shop.example/send\n\
+                        Permissions: Outside the sandbox, with network. The page gets each file whole and can send it on at once, without asking again\n\
+                        File \"list.csv\", 21 bytes:\nname,count\napples,12\n"
+                    .into(),
+                requested_by: None,
+                session_option: None,
+                image: None,
+            });
+            app
+        }
         other => {
             panic!(
-                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\", \"compacted\", \"desktop approval\" or \"site approval\""
+                "unknown fixture {other:?}; use \"empty\", \"activity\", \"interrupted\", \"compacted\", \"desktop approval\", \"site approval\" or \"upload approval\""
             )
         }
     }

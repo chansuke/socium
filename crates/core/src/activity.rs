@@ -377,14 +377,19 @@ pub fn summarize_tool_input(tool: &str, input: &Value) -> String {
         return crate::plan::summarize_update(input);
     }
     if tool == "browser_files" {
-        return one_line(input["directory"].as_str().unwrap_or_default());
+        let accepts = input["accept_dialogs"] == true;
+        let other = if accepts { "accept dialogs" } else { "" };
+        return one_line(input["directory"].as_str().unwrap_or(other));
     }
     if let "computer" | "browser" = tool {
         let actions = input["actions"].as_array().into_iter().flatten();
         let steps = actions.map(|action| {
             let name = action["action"].as_str().unwrap_or_default();
+            let paths = action["paths"].as_array().into_iter().flatten();
+            let paths = paths.filter_map(Value::as_str).collect::<Vec<_>>();
             match action["text"].as_str().or_else(|| action["url"].as_str()) {
                 Some(text) => format!("{name} {text:?}"),
+                None if !paths.is_empty() => format!("{name} {:?}", paths.join(" ")),
                 None => name.to_string(),
             }
         });
@@ -771,9 +776,14 @@ mod tests {
                 &json!({"actions": [
                     {"action": "navigate", "url": "http://workspace.localhost/"},
                     {"action": "read_page"},
+                    {"action": "file_upload", "paths": ["a.csv", "b.csv"]},
                 ]})
             ),
-            "navigate \"http://workspace.localhost/\", read_page"
+            "navigate \"http://workspace.localhost/\", read_page, file_upload \"a.csv b.csv\""
+        );
+        assert_eq!(
+            summarize_tool_input("browser_files", &json!({"accept_dialogs": true})),
+            "accept dialogs"
         );
         assert_eq!(
             summarize_tool_input("browser_files", &json!({"directory": "dist"})),

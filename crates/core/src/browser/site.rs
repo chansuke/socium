@@ -97,24 +97,9 @@ impl Site {
         if path.ends_with('/') || path.is_empty() {
             requested.push("index.html");
         }
-        // The name asked for counts as well as the file it leads to: a
-        // link called `.env` is as private as one that points to it.
-        let Ok(relative) = requested.strip_prefix(&self.workspace) else {
+        let Some(file) = self.find(&requested) else {
             return missing();
         };
-        let Some(relative) = relative.to_str() else {
-            return missing();
-        };
-        let Ok(file) = resolve_workspace_path(&self.workspace, relative) else {
-            return missing();
-        };
-        if !file.starts_with(&self.root)
-            || self.is_withheld(&file)
-            || self.is_withheld(&requested)
-            || file.is_dir()
-        {
-            return missing();
-        }
         match read(&file) {
             Ok(Some((body, version))) => Answer {
                 status: 200,
@@ -125,6 +110,31 @@ impl Site {
             Ok(None) => Answer::refusal(413, "Too large, or not a regular file"),
             Err(_) => missing(),
         }
+    }
+
+    /// What the file at `path`, relative to the root, holds.
+    pub(super) fn file(&self, path: &Path) -> Result<Vec<u8>, String> {
+        let file = self
+            .find(&self.root.join(path))
+            .ok_or("there is no such file in the workspace, or it is kept from pages")?;
+        match read(&file) {
+            Ok(Some((body, _))) => Ok(body),
+            Ok(None) => Err("it is too large, or not a regular file".into()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// The file `requested` leads to, unless pages may not have it.
+    fn find(&self, requested: &Path) -> Option<PathBuf> {
+        // The name asked for counts as well as the file it leads to: a
+        // link called `.env` is as private as one that points to it.
+        let relative = requested.strip_prefix(&self.workspace).ok()?.to_str()?;
+        let file = resolve_workspace_path(&self.workspace, relative).ok()?;
+        let is_given = file.starts_with(&self.root)
+            && !self.is_withheld(&file)
+            && !self.is_withheld(requested)
+            && !file.is_dir();
+        is_given.then_some(file)
     }
 
     fn is_withheld(&self, path: &Path) -> bool {

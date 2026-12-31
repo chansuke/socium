@@ -113,7 +113,8 @@ max_output_tokens = 32000
 #     One line shown in the /model picker.
 #   features = ["adaptive_thinking", "effort", "eager_input_streaming",
 #               "anthropic_text_editor", "prompt_caching",
-#               "reasoning_content", "vision", "computer_use"]
+#               "reasoning_content", "vision", "computer_use",
+#               "browser_use"]
 #     Anthropic extensions to send; omit for compatible endpoints. On
 #     openai-chat two apply: "effort", sent as reasoning_effort, and
 #     "reasoning_content", which keeps the reasoning_content a model
@@ -132,6 +133,7 @@ max_output_tokens = 32000
 #     "computer_use", on anthropic and openai-responses, sends desktop
 #     control as the provider's own computer tool. Built-in Claude models
 #     have it; leave it out for a model that refuses that tool.
+#     "browser_use", on anthropic, does the same for the browser.
 #   compact_model = "<alias>"
 #     Model that summarizes history; defaults to this model.
 #   compact_at_tokens = 200000

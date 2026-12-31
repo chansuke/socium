@@ -5,7 +5,7 @@
 use crate::access::{Grant, SiteAccess, SiteGrant};
 use crate::chrome::{Attached, Chrome, Connection, Event};
 use crate::control::TaskControl;
-use crate::conversation::{ToolContent, ToolDefinition};
+use crate::conversation::{OpenTab, ToolContent, ToolDefinition};
 use crate::images::ImageStore;
 use crate::progress::AgentProgress;
 use crate::settings::{BrowserProfile, BrowserSettings, PathPatterns};
@@ -31,21 +31,22 @@ mod reach;
 mod site;
 #[cfg(test)]
 pub(crate) mod tests;
+mod upload;
 mod web;
 #[cfg(test)]
 mod web_tests;
 
-pub(crate) use crate::constants::BROWSER_TOOL_NAME;
+pub(crate) use crate::constants::{BROWSER_FILES_TOOL_NAME, BROWSER_TOOL_NAME};
 pub(crate) use actions::looks_at_a_page;
 use leave::{Held, InUse};
 use logs::{Logs, redact};
 use reach::Reach;
 use site::{FileVersion, ORIGIN, Site};
+use upload::{Chooser, Copies};
 use web::{Decision, Sites};
 
 /// How long a Chrome that keeps its profile may take to write it.
 const CLOSE_PATIENCE: Duration = Duration::from_secs(5);
-pub(crate) const BROWSER_FILES_TOOL_NAME: &str = "browser_files";
 
 /// Looked for in this order when the user names no program.
 const PROGRAMS: &[&str] = &[
@@ -114,6 +115,10 @@ pub(crate) struct BrowserControl {
     work: Slot,
     /// `None` for a subagent.
     web: Option<Web>,
+    /// What pages were given with `file_upload`.
+    copies: Mutex<Copies>,
+    /// Whether the next call accepts what pages ask in dialogs.
+    accepts_dialogs: AtomicBool,
 }
 
 /// One Chrome at a time, and what is known of its pages.
@@ -171,6 +176,8 @@ struct State {
     /// How the running call accepts `confirm` and `prompt`. They are
     /// dismissed without one.
     dialog_answer: Option<Acceptance>,
+    /// The last page that asked for files, while a click waits for one.
+    chooser: Option<Chooser>,
     /// The workspace files pages were given, as they were then.
     shown: HashMap<PathBuf, FileVersion>,
 }
@@ -254,7 +261,7 @@ enum Profile {
     Kept {
         path: PathBuf,
         /// Held as long as this Chrome uses it.
-        _lock: std::fs::File,
+        lock: std::fs::File,
     },
 }
 
@@ -294,7 +301,7 @@ impl Profile {
         })?;
         Ok(Self::Kept {
             path: path.to_path_buf(),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -307,8 +314,15 @@ impl Profile {
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        if let Self::Fresh(path) = self {
-            let _ = std::fs::remove_dir_all(path);
+        match self {
+            Self::Fresh(path) => {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            // Closing it is not enough: a process that another thread starts
+            // has a copy until it runs its program, and that keeps the lock.
+            Self::Kept { lock, .. } => {
+                let _ = lock.unlock();
+            }
         }
     }
 }
@@ -450,6 +464,8 @@ impl BrowserControl {
             runtime_dir,
             work,
             web: Some(web),
+            copies: Mutex::default(),
+            accepts_dialogs: AtomicBool::new(false),
         }
     }
 
@@ -530,6 +546,8 @@ impl BrowserControl {
             runtime_dir: self.runtime_dir.clone(),
             work: Slot::reaching(self.work.world.hosts.clone()),
             web: None,
+            copies: Mutex::default(),
+            accepts_dialogs: AtomicBool::new(false),
         }
     }
 
@@ -556,6 +574,7 @@ impl BrowserControl {
             call,
             once: RefCell::default(),
             progress: RefCell::new(on_progress),
+            tab_lists: RefCell::default(),
         })
     }
 
@@ -569,9 +588,19 @@ impl BrowserControl {
     }
 
     fn choose_site(&self, call: BrowserCall<'_>) -> Result<String, ToolError> {
-        let directory = call.input["directory"]
-            .as_str()
-            .ok_or("browser_files needs directory")?;
+        // Offered where the provider's own tool stands for `browser`, which
+        // has no action for it.
+        let accepts = call.input["accept_dialogs"].as_bool();
+        if let Some(accepts) = accepts {
+            self.accepts_dialogs.store(accepts, Ordering::Release);
+        }
+        let Some(directory) = call.input["directory"].as_str() else {
+            return match accepts {
+                Some(true) => Ok("Dialogs of pages are accepted in your next browser calls, until their results.".into()),
+                Some(false) => Ok("Dialogs of pages are dismissed.".into()),
+                None => Err("browser_files needs directory".into()),
+            };
+        };
         let site = Site::open(call.workspace_root, directory, call.sensitive)?;
         let has_index = site.answer("/").status == 200;
         self.work.world.lock().site = Some(site);
@@ -644,6 +673,9 @@ impl BrowserControl {
             ("HOME", Some(profile.path().to_string_lossy().into_owned())),
             ("PATH", Some(self.path.clone())),
             ("LANG", self.language.clone()),
+            // Without it, or with LANG unset, Chrome opens no file whose
+            // name is not ASCII, and a page gets it empty.
+            ("LC_CTYPE", Some("C.UTF-8".into())),
         ]
         .into_iter()
         .filter_map(|(name, value)| Some((name.to_string(), value?)))
@@ -995,6 +1027,17 @@ impl World {
                 );
                 note_down(&mut self.lock().blocked, NO_DOWNLOADS.into());
             }
+            "Page.fileChooserOpened" => {
+                let frame = &event.params["frameId"];
+                let mut state = self.lock();
+                // A frame's is not of the page that the user is asked about.
+                if state.tabs.iter().any(|tab| *frame == tab.target) {
+                    state.chooser = Some(Chooser {
+                        session: event.session.unwrap_or_default().into(),
+                        node: event.params["backendNodeId"].as_i64(),
+                    });
+                }
+            }
             "Page.javascriptDialogOpening" => {
                 // The page stands still until it is answered.
                 let kind = event.params["type"].as_str().unwrap_or("alert");
@@ -1308,6 +1351,8 @@ struct Driver<'a> {
     /// Sites the user allowed for this call alone.
     once: RefCell<Vec<SiteGrant>>,
     progress: RefCell<&'a mut dyn FnMut(AgentProgress)>,
+    /// The open tabs after each action that lists them.
+    tab_lists: RefCell<Vec<Vec<OpenTab>>>,
 }
 
 impl<'a> Driver<'a> {

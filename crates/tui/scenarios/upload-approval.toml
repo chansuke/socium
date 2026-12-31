@@ -1,0 +1,12 @@
+description = "A request to give a site a file shows the page and what is in the file, and has no session option"
+fixture = "upload approval"
+
+[[step]]
+expect = [
+  "wants to give list.csv to the page https://shop.example/send",
+  "without asking again",
+  "File \"list.csv\", 21 bytes",
+  "apples,12",
+  "❯ 1. Allow once",
+  "2. Deny",
+]

@@ -439,7 +439,7 @@ impl Turn<'_> {
         let request = json!({
             "workspace": self.call.workspace_root,
             "tool_call_id": self.call.tool_use_id,
-            "arguments": crate::providers::computer::portable_input(tool, self.call.input),
+            "arguments": crate::providers::toolset::portable_input(tool, self.call.input),
             "reason": reason,
             "permissions": format!("Outside the sandbox, on your desktop. {permissions}"),
             "review": review,

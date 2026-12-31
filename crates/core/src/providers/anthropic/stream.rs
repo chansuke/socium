@@ -1,5 +1,6 @@
 use crate::conversation::{AgentMessageResponse, ContentBlock};
 use crate::providers::error::ProviderError;
+use crate::providers::toolset::{self, Toolset};
 use crate::providers::{BlockKind, ProviderEvent, TokenUsage};
 use serde::Deserialize;
 use serde_json::Value;
@@ -158,8 +159,8 @@ struct ToolUseBlockState {
     name: String,
     initial_input: Value,
     input_json: String,
-    /// `name` is a member of the computer toolset.
-    computer_member: bool,
+    /// The toolset that `name` is a member of.
+    toolset: Option<&'static Toolset>,
 }
 
 impl StreamingMessageBuilder {
@@ -347,13 +348,8 @@ impl StreamingMessageBuilder {
                             }
                         }
                     };
-                    if state.computer_member {
-                        let id = crate::providers::computer::push_member(
-                            &mut content,
-                            state.id,
-                            &state.name,
-                            input,
-                        );
+                    if let Some(toolset) = state.toolset {
+                        let id = toolset.push_member(&mut content, state.id, &state.name, input);
                         invalid_tool_inputs.extend(invalid.map(|why| (id, why)));
                         continue;
                     }
@@ -392,11 +388,8 @@ impl StreamingMessageBuilder {
                 ..
             } => Some(BlockKind::ToolUse {
                 id: id.clone(),
-                name: if is_computer(toolset_name.as_deref()) {
-                    crate::constants::COMPUTER_TOOL_NAME.into()
-                } else {
-                    name.clone()
-                },
+                name: toolset::named(toolset_name.as_deref())
+                    .map_or_else(|| name.clone(), |toolset| toolset.tool().into()),
             }),
             StreamContentBlockStart::Unknown => None,
         };
@@ -450,7 +443,7 @@ impl StreamingMessageBuilder {
                 name,
                 initial_input: input,
                 input_json: String::new(),
-                computer_member: is_computer(toolset_name.as_deref()),
+                toolset: toolset::named(toolset_name.as_deref()),
             }),
             StreamContentBlockStart::Unknown => StreamingContentBlock::Ignored,
         };
@@ -511,10 +504,6 @@ impl StreamingMessageBuilder {
 
         Ok(())
     }
-}
-
-fn is_computer(toolset_name: Option<&str>) -> bool {
-    toolset_name == Some(crate::providers::computer::TOOLSET_NAME)
 }
 
 fn ensure_block_capacity(blocks: &mut Vec<Option<StreamingContentBlock>>, index: usize) {
