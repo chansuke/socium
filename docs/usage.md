@@ -222,6 +222,8 @@ does so without asking, in a Chrome that you do not see.
   each time and removed when Socium exits.
 - A page's `confirm` and `prompt` dialogs are dismissed unless the model chose to
   accept them in that call.
+- The model can give a page's file field files of the workspace, except those the
+  browser does not serve.
 - Looking at a page counts as the check before a turn ends when the page loaded
   every code file the turn edited, as it is now.
 - The model reads a page as text, so any model can use it. Screenshots go only to
@@ -258,13 +260,17 @@ display.
   operating until the end of that call. The session option covers that one site.
 - On a site you let it operate, the model acts as you. It can send a form or buy
   something without asking again.
+- Before a site gets a file, Socium asks every time and shows the page and what is
+  in the file: the first 20,000 characters of text, or only the size of anything
+  else. The site gets the file as you saw it, even if it changes meanwhile. Only
+  files of the workspace can be sent, and none that match `approval.sensitive`.
 - This Chrome has none of your usual logins. Log in yourself in its window: the
   model fills in no password. The logins last until you remove
   [the profile](configuration.md#browser). Between the model's calls, pages go
   where you lead them without a question, but the model still asks before it
   reads a new site. Tabs you open yourself stay out of its reach.
 - Frames of other sites, such as payment forms, are gray in screenshots, and the
-  model neither reads nor operates them. It cannot download or upload files, run
+  model neither reads nor operates them. It cannot download files, run
   JavaScript, or open addresses of your own machine or network here.
 
 `socium -p --browser` has no one to ask, so it opens only the sites in

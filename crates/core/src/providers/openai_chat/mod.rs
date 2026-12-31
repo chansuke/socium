@@ -213,7 +213,7 @@ fn append_message(
                         "type": "function",
                         "function": {
                             "name": name,
-                            "arguments": crate::providers::computer::portable_input(name, input)
+                            "arguments": crate::providers::toolset::portable_input(name, input)
                                 .to_string(),
                         },
                     })),

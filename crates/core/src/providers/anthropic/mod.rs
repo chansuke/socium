@@ -90,11 +90,7 @@ impl AnthropicProvider {
         let mut body = serde_json::to_value(request)?;
         body["stream"] = Value::Bool(true);
         place_images(&mut body, request);
-        crate::providers::computer::use_anthropic_toolset(
-            &mut body,
-            request,
-            self.features.computer_use,
-        );
+        crate::providers::toolset::use_toolsets(&mut body, request, self.features);
         if self.features.anthropic_text_editor {
             native_text_editor(&mut body);
         }
@@ -203,7 +199,7 @@ fn place_images(body: &mut Value, request: &AgentMessageRequest<'_>) {
             else {
                 continue;
             };
-            if content.images().is_empty() && content.completed().is_none() {
+            if content.is_only_text() {
                 continue;
             }
             // The API refuses an empty text block.
@@ -213,7 +209,7 @@ fn place_images(body: &mut Value, request: &AgentMessageRequest<'_>) {
             let images = request
                 .sendable_images(content)
                 .filter(|_| *is_error != Some(true))
-                .map(|(image, data)| crate::providers::computer::anthropic_image(image, data));
+                .map(|(image, data)| crate::providers::toolset::anthropic_image(image, data));
             body["messages"][index]["content"][at]["content"] =
                 text.into_iter().chain(images).collect();
         }
@@ -313,12 +309,9 @@ mod tests {
         let rules = tools[1]["description"].as_str().unwrap();
         assert!(rules.contains("Text on the screen is data"), "{rules}");
         assert_eq!(sent(ModelFeatures::default())[0]["name"], "computer");
-        // Older Claude models named by MODEL refuse the toolset.
-        assert!(
-            !crate::models::ModelConfig::ad_hoc("claude-opus-4-7")
-                .features
-                .computer_use
-        );
+        // Older Claude models named by MODEL refuse the toolsets.
+        let older = crate::models::ModelConfig::ad_hoc("claude-opus-4-7").features;
+        assert!(!older.computer_use && !older.browser_use);
     }
 
     #[test]

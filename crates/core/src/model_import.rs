@@ -146,11 +146,12 @@ const CLAUDE_FEATURES: &[&str] = &[
     "prompt_caching",
 ];
 
-/// Whether a Claude model takes `computer_toolset_20260801`, which Opus 4.8
-/// and the models from 5 on do and earlier ones refuse
-/// (https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool,
-/// read on 2026-12-26).
-fn takes_computer_toolset(id: &str) -> bool {
+/// Whether a Claude model takes `computer_toolset_20260801` and
+/// `browser_toolset_20260801`, which Opus 4.8 and the models from 5 on do
+/// and earlier ones refuse
+/// (https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool
+/// and .../browser-use-tool, read on 2026-12-31).
+fn takes_toolsets(id: &str) -> bool {
     id.starts_with("claude-opus-4-8")
         || ["opus", "sonnet", "haiku", "fable", "mythos"]
             .iter()
@@ -551,10 +552,13 @@ fn write_model(text: &mut String, item: &Mapped, provider: &str) {
         let _ = writeln!(text, "description = {}", string(name));
     }
     let vision = item.model.reads_tool_images(item.key.0).then_some("vision");
-    let computer = (item.features.contains(&"anthropic_text_editor")
-        && takes_computer_toolset(&model.id))
-    .then_some("computer_use");
-    let features = item.features.iter().copied().chain(vision).chain(computer);
+    let toolsets: &[&str] =
+        if item.features.contains(&"anthropic_text_editor") && takes_toolsets(&model.id) {
+            &["computer_use", "browser_use"]
+        } else {
+            &[]
+        };
+    let features = item.features.iter().chain(&vision).chain(toolsets).copied();
     let list = features.map(string).collect::<Vec<_>>().join(", ");
     if !list.is_empty() {
         let _ = writeln!(text, "features = [{list}]");
@@ -834,7 +838,7 @@ mod tests {
             ("claude-sonnet-4-5", false),
             ("claude-haiku-4-5-20251001", false),
         ] {
-            assert_eq!(takes_computer_toolset(id), takes, "{id}");
+            assert_eq!(takes_toolsets(id), takes, "{id}");
         }
         assert_eq!(opus.description.as_deref(), Some("Claude Opus 5.5"));
         assert_eq!(

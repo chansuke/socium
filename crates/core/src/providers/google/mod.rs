@@ -309,7 +309,7 @@ fn model_parts(
                 call.insert("name".into(), Value::String(name.clone()));
                 call.insert(
                     "args".into(),
-                    crate::providers::computer::portable_input(name, input),
+                    crate::providers::toolset::portable_input(name, input),
                 );
                 if let Some(id) = &sent_id {
                     call.insert("id".into(), Value::String(id.clone()));

@@ -147,6 +147,18 @@ pub(crate) struct ToolContent {
     images: Vec<ImageRef>,
     /// Set when a list of actions failed: how many succeeded before.
     completed: Option<usize>,
+    /// The open tabs after each action of the browser that lists them. The
+    /// text says the same; Anthropic's own tool takes them in this form.
+    tabs: Vec<Vec<OpenTab>>,
+}
+
+/// A tab of the browser, as far as the model may know it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OpenTab {
+    pub(crate) id: u32,
+    pub(crate) title: String,
+    pub(crate) url: String,
+    pub(crate) is_active: bool,
 }
 
 /// An image a tool returned, kept in a file of the session (ADR 26).
@@ -185,6 +197,7 @@ enum SavedToolPart {
     Text { text: String },
     Image(ImageRef),
     Stopped { completed: usize },
+    Tabs { open: Vec<OpenTab> },
 }
 
 impl From<SavedToolContent> for ToolContent {
@@ -200,6 +213,7 @@ impl From<SavedToolContent> for ToolContent {
                         SavedToolPart::Stopped { completed } => {
                             content.completed = Some(completed);
                         }
+                        SavedToolPart::Tabs { open } => content.tabs.push(open),
                     }
                 }
             }
@@ -210,9 +224,10 @@ impl From<SavedToolContent> for ToolContent {
 
 impl From<ToolContent> for SavedToolContent {
     fn from(content: ToolContent) -> Self {
-        if content.images.is_empty() && content.completed.is_none() {
+        if content.is_only_text() {
             return Self::Text(content.text);
         }
+        let tabs = content.tabs.into_iter();
         let stopped = content
             .completed
             .map(|completed| SavedToolPart::Stopped { completed });
@@ -221,6 +236,7 @@ impl From<ToolContent> for SavedToolContent {
             std::iter::once(text)
                 .chain(content.images.into_iter().map(SavedToolPart::Image))
                 .chain(stopped)
+                .chain(tabs.map(|open| SavedToolPart::Tabs { open }))
                 .collect(),
         )
     }
@@ -272,8 +288,22 @@ impl ToolContent {
         Self {
             text,
             images,
-            completed: None,
+            ..Self::default()
         }
+    }
+
+    /// Adds the open tabs after each action that lists them, in order.
+    pub(crate) fn with_tabs(self, tabs: Vec<Vec<OpenTab>>) -> Self {
+        Self { tabs, ..self }
+    }
+
+    pub(crate) fn tabs(&self) -> &[Vec<OpenTab>] {
+        &self.tabs
+    }
+
+    /// Whether the text is all there is to save or send.
+    pub(crate) fn is_only_text(&self) -> bool {
+        self.images.is_empty() && self.completed.is_none() && self.tabs.is_empty()
     }
 
     /// Marks the result of a list of actions that failed after `completed`
@@ -582,6 +612,20 @@ mod tests {
         let read: ToolContent = serde_json::from_str(&saved).unwrap();
         assert_eq!(read, content);
         assert_eq!(read.completed(), Some(2));
+    }
+
+    #[test]
+    fn a_result_keeps_the_tabs_after_each_action() {
+        let tab = |id| super::OpenTab {
+            id,
+            title: "T".into(),
+            url: "http://a.test/".into(),
+            is_active: true,
+        };
+        let content = ToolContent::from("opened").with_tabs(vec![vec![tab(1)], vec![tab(2)]]);
+        let saved = serde_json::to_string(&content).unwrap();
+        let read: ToolContent = serde_json::from_str(&saved).unwrap();
+        assert_eq!(read, content);
     }
 
     #[test]

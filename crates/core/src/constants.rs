@@ -41,6 +41,8 @@ pub const MAX_KEPT_COMMAND_OUTPUTS: usize = 100;
 pub(crate) const COMPUTER_TOOL_NAME: &str = "computer";
 /// A list of actions on web pages.
 pub(crate) const BROWSER_TOOL_NAME: &str = "browser";
+/// Which directory of the workspace those pages come from.
+pub(crate) const BROWSER_FILES_TOOL_NAME: &str = "browser_files";
 pub const TEXT_EDITOR_TOOL_NAME: &str = "str_replace_based_edit_tool";
 // Keep this aligned with Anthropic text editor tool output limits.
 pub const MAX_TEXT_EDITOR_VIEW_CHARACTERS: usize = 50_000;

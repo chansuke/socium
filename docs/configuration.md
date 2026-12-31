@@ -186,6 +186,13 @@ it to Claude Opus 4.8 and Claude models from version 5 on. Add it by hand to an
 OpenAI model that supports the `computer` tool. Other models with `vision` get
 desktop control as an ordinary tool.
 
+On `anthropic`, the `browser_use` feature does the same for the
+[browser](#browser), with
+[Anthropic's browser tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/browser-use-tool).
+The same Claude models have it. While the browser is enabled, that tool adds
+about 6,600 input tokens to each request. Every other model gets the browser as
+an ordinary tool.
+
 - `wire = "anthropic"` speaks Anthropic Messages. Anthropic extensions
   (adaptive thinking, effort, eager tool input streaming, the built-in text
   editor tool type, and prompt caching) are sent only to models whose

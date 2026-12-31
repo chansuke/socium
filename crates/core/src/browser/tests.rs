@@ -257,6 +257,89 @@ fn the_model_chooses_the_answer_to_a_dialog_for_one_call() {
     assert!(later.contains("confirm false"), "{later}");
 }
 
+#[test]
+fn dialogs_are_accepted_for_the_one_call_after_the_model_said_so() {
+    let page = "<button onclick=\"out.textContent = 'said ' + confirm('Sure?')\">Ask</button><p id=out></p>";
+    let Some(fixture) = Fixture::open(&[("index.html", page)]) else {
+        return;
+    };
+    let shown = fixture.act(json!([{"action": "navigate", "url": HOME}, {"action": "read_page"}]));
+    let ask = json!([{"action": "left_click", "target": reference(&shown, "\"Ask\"")}, {"action": "get_page_text"}]);
+    let set = |input| fixture.call(BROWSER_FILES_TOOL_NAME, input, false);
+    set(json!({"accept_dialogs": true})).unwrap();
+    let accepted = fixture.act(ask.clone());
+    assert!(accepted.contains("said true"), "{accepted}");
+    let dismissed = fixture.act(ask);
+    assert!(dismissed.contains("said false"), "{dismissed}");
+    assert!(set(json!({})).is_err());
+}
+
+#[test]
+fn a_url_opens_without_its_scheme_and_a_tab_by_its_name_as_text() {
+    let Some(fixture) = Fixture::open(&[("index.html", "<p>home")]) else {
+        return;
+    };
+    let read = fixture.act(json!([
+        {"action": "navigate", "url": "workspace.localhost/"},
+        {"action": "get_page_text", "tab_id": "1"}
+    ]));
+    assert!(read.contains("home"), "{read}");
+}
+
+/// Says which files each of its fields got, and what is in them.
+const UPLOADS: &str = r#"<title>Send</title>
+<label>One <input type=file id=one></label><label>Many <input type=file id=many multiple></label>
+<input type=file id=unseen style="display:none"><button onclick="unseen.click()">Attach</button>
+<button>Nothing</button><p id=out></p>
+<script>for (const field of document.querySelectorAll('input')) field.onchange = async () => {
+  const got = [];
+  for (const file of field.files) got.push(file.name + '=' + await file.text());
+  out.textContent = field.id + ' got ' + got.join(' and ');
+}</script>"#;
+
+#[test]
+fn a_page_gets_the_files_the_model_names_but_no_private_one() {
+    let files = [
+        ("index.html", UPLOADS),
+        ("名簿.csv", "Sato"),
+        ("b.txt", "bee"),
+        (".env", "KEY=1"),
+    ];
+    let Some(fixture) = Fixture::open(&files) else {
+        return;
+    };
+    let page = fixture.act(json!([{"action": "navigate", "url": HOME}, {"action": "read_page"}]));
+    let give = |label: &str, paths: Value| {
+        fixture.act(json!([
+            {"action": "file_upload", "target": reference(&page, label), "paths": paths},
+            {"action": "wait", "duration": 0.2},
+            {"action": "get_page_text"}
+        ]))
+    };
+    let one = give("One", json!(["名簿.csv"]));
+    assert!(one.contains("one got 名簿.csv=Sato"), "{one}");
+    let absolute = fixture.workspace.path().join("b.txt");
+    let many = give("Many", json!(["名簿.csv", absolute]));
+    assert!(
+        many.contains("many got 名簿.csv=Sato and b.txt=bee"),
+        "{many}"
+    );
+    let behind = give("\"Attach\"", json!(["b.txt"]));
+    assert!(behind.contains("unseen got b.txt=bee"), "{behind}");
+
+    let refused = [
+        ("One", json!(["b.txt", "名簿.csv"]), "takes one file"),
+        ("One", json!([".env"]), "kept from pages"),
+        ("One", json!(["../elsewhere"]), "kept from pages"),
+        ("One", json!([]), "needs paths"),
+        ("\"Nothing\"", json!(["b.txt"]), "asked for no file"),
+    ];
+    for (label, paths, why) in refused {
+        let refused = give(label, paths);
+        assert!(refused.contains(why), "{refused}");
+    }
+}
+
 /// What the stop check of a turn relies on.
 #[test]
 fn a_file_counts_as_shown_only_as_it_was_when_a_page_loaded_it() {

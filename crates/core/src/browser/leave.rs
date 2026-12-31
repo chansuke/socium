@@ -6,6 +6,7 @@ use super::{Driver, World, note_down};
 use crate::access::{Grant, SiteAccess, SiteGrant};
 use crate::constants::BROWSER_TOOL_NAME;
 use crate::progress::AgentProgress;
+use crate::providers::toolset::portable_input;
 use crate::tool_error::ToolError;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ pub(super) fn needed(action: &str) -> Option<SiteAccess> {
     }
 }
 
-fn shown(url: &str) -> String {
+pub(super) fn shown(url: &str) -> String {
     match url.char_indices().nth(MAX_URL) {
         Some((end, _)) => format!(
             "{} (and {} more characters)",
@@ -119,18 +120,11 @@ impl Driver<'_> {
                 "Outside the sandbox, with network. The model clicks and types on the pages as you, {logins}. It may send, buy or change things there without asking again"
             ),
         };
-        let request = json!({
-            "workspace": self.call.workspace_root,
-            "tool_call_id": self.call.tool_use_id,
-            "arguments": self.call.input,
-            "reason": format!("The model wants to {doing} {}", shown(url)),
-            "permissions": permissions,
-        });
-        let approved = control.approve(
-            BROWSER_TOOL_NAME,
-            &request,
+        let approved = self.approve(
+            &format!("The model wants to {doing} {}", shown(url)),
+            &permissions,
+            "",
             Some(Grant::Site(grant.clone())),
-            &mut |event: AgentProgress| (self.progress.borrow_mut())(event),
         );
         if approved {
             Ok(())
@@ -141,6 +135,30 @@ impl Driver<'_> {
             )
             .into())
         }
+    }
+
+    /// Asks the user, who also sees `review` below the call.
+    pub(super) fn approve(
+        &self,
+        reason: &str,
+        permissions: &str,
+        review: &str,
+        grant: Option<Grant>,
+    ) -> bool {
+        let request = json!({
+            "workspace": self.call.workspace_root,
+            "tool_call_id": self.call.tool_use_id,
+            "arguments": portable_input(BROWSER_TOOL_NAME, self.call.input),
+            "reason": reason,
+            "permissions": permissions,
+            "review": review,
+        });
+        self.call.control.approve(
+            BROWSER_TOOL_NAME,
+            &request,
+            grant,
+            &mut |event: AgentProgress| (self.progress.borrow_mut())(event),
+        )
     }
 
     /// Asks about every page that waits to go to another site, and lets it

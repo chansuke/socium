@@ -314,6 +314,61 @@ fn leave_to_read_a_page_is_asked_again_for_a_click() {
 }
 
 #[test]
+fn a_site_gets_a_file_only_after_the_user_saw_it_each_time() {
+    let shop = Server::start(vec![page(
+        "/",
+        "<title>Shop</title><label>Photo <input type=file id=f></label><p id=out>none</p>
+<script>f.onchange = show; async function show() { out.textContent = 'got ' + await f.files[0].text() }</script>
+<button onclick=show()>Again</button>",
+    )]);
+    let Some(mut fixture) = Fixture::open(&[&shop]) else {
+        return;
+    };
+    let note = fixture.dir.path().join("note.txt");
+    std::fs::write(&note, "meet at noon").unwrap();
+    let home = origin("shop", &shop);
+    let read = fixture.act(
+        &[AllowForSession],
+        json!([open(&home), {"action": "read_page"}]),
+    );
+    let give = json!([
+        {"action": "file_upload", "target": reference(&read, "Photo"), "paths": ["note.txt"]},
+        {"action": "wait", "duration": 0.2}
+    ]);
+    let look = json!([{"action": "get_page_text"}]);
+
+    // Leave to operate the site is not leave to send it a file.
+    let refused = fixture.act(&[AllowForSession, Deny], give.clone());
+    assert!(refused.contains("did not allow the files"), "{refused}");
+    let asked = fixture.asked();
+    for part in ["note.txt", "meet at noon", home.as_str()] {
+        assert!(asked.contains(part), "{part} in {asked}");
+    }
+    assert!(fixture.act(&[], look.clone()).contains("none"));
+
+    // An answer for the session counts once.
+    for _ in 0..2 {
+        fixture.act(&[AllowForSession], give.clone());
+        let got = fixture.act(&[], look.clone());
+        assert!(got.contains("got meet at noon"), "{got}");
+    }
+    // The page keeps what the user saw, whatever becomes of the file.
+    std::fs::write(&note, "changed").unwrap();
+    let again = json!([
+        {"action": "left_click", "target": reference(&read, "\"Again\"")},
+        {"action": "wait", "duration": 0.2},
+        {"action": "get_page_text"}
+    ]);
+    let kept = fixture.act(&[], again);
+    assert!(kept.contains("got meet at noon"), "{kept}");
+
+    // Nobody is there to be asked.
+    fixture.control = TaskControl::default();
+    let refused = fixture.act(&[], give);
+    assert!(refused.contains("no one can answer"), "{refused}");
+}
+
+#[test]
 fn a_frame_of_another_site_is_not_read_shown_or_operated() {
     let other = Server::start(vec![page(
         "/",
@@ -582,6 +637,21 @@ fn a_login_lasts_and_one_socium_uses_the_profile_at_a_time() {
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o755)).unwrap();
     let open_to_all = Profile::kept(&profile).err().unwrap().to_string();
     assert!(open_to_all.contains("chmod 700"), "{open_to_all}");
+}
+
+#[test]
+fn a_profile_is_free_at_once_even_if_a_new_process_still_holds_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let profile = Profile::kept(&path).unwrap();
+    let Profile::Kept { lock, .. } = &profile else {
+        panic!("not kept");
+    };
+    // What a process started meanwhile has until it runs its program.
+    let _copy = lock.try_clone().unwrap();
+    assert!(Profile::kept(&path).is_err());
+    drop(profile);
+    assert!(Profile::kept(&path).is_ok());
 }
 
 #[test]

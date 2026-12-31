@@ -9,9 +9,10 @@ mod stream;
 use crate::conversation::{AgentMessageRequest, ContentBlock, Message, MessageContent, Role};
 use crate::models::{ModelConfig, ModelFeatures, ProviderConfig};
 use crate::providers::anthropic::request_options::RequestOptions;
-use crate::providers::computer::{OpenAiCall, is_openai_call, openai_calls, portable_input};
+use crate::providers::computer::{OpenAiCall, is_openai_call, openai_calls};
 use crate::providers::error::{ProviderError, api_error};
 use crate::providers::sse::read_events;
+use crate::providers::toolset::portable_input;
 use crate::providers::{
     Provider, ProviderCapabilities, ProviderEvent, ProviderKind, ProviderResponse, bearer,
 };

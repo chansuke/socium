@@ -4,11 +4,12 @@ use super::page::Reading;
 use super::reach::Reach;
 use super::{BROWSER_TOOL_NAME, Driver, keys};
 use crate::access::SiteAccess;
-use crate::conversation::{ImageRef, ToolContent, ToolDefinition};
+use crate::conversation::{ImageRef, OpenTab, ToolContent, ToolDefinition};
 use crate::tool_error::ToolError;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const MAX_ACTIONS: usize = 30;
@@ -26,6 +27,7 @@ const NOTCH: f64 = 100.0;
 #[serde(deny_unknown_fields)]
 struct Action {
     action: String,
+    #[serde(default, deserialize_with = "tab_number")]
     tab_id: Option<u32>,
     url: Option<String>,
     target: Option<Target>,
@@ -42,11 +44,31 @@ struct Action {
     r#ref: Option<String>,
     query: Option<String>,
     value: Option<Value>,
+    paths: Option<Vec<String>>,
+}
+
+/// Anthropic's own browser tool names a tab by a string.
+fn tab_number<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Tab {
+        Number(u32),
+        Name(String),
+    }
+    match Option::<Tab>::deserialize(from)? {
+        None => Ok(None),
+        Some(Tab::Number(number)) => Ok(Some(number)),
+        Some(Tab::Name(name)) => name.parse().map(Some).map_err(|_| {
+            serde::de::Error::custom(format!(
+                "tab_id is a number that list_tabs gives, not {name:?}"
+            ))
+        }),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "TargetFields")]
-enum Target {
+pub(super) enum Target {
     Ref { r#ref: String },
     Coordinate { x: f64, y: f64 },
 }
@@ -115,6 +137,7 @@ pub(super) fn definition() -> ToolDefinition {
          Going from the one to the other starts the browser anew, without its tabs. The result names requests that were refused. \
          Sites of the web open too if the user turned the web on with /browser, in a second browser; its tabs stay beside the others. \
          The user is asked about each site, once to read it and again to click or type on it. There, passwords, downloads, javascript_exec and frames of other sites are closed to you; ask the user to log in. \
+         file_upload gives a file field files of the workspace. Its target is the field, or the button that opens the choice of files, which you do not click yourself. A site gets them only after the user has seen them. \
          When a page misbehaves, read_console and read_network give what happened since you last read them. \
          Actions run in order and stop at the first that fails. Send them together when you know what each will meet. \
          Prefer read_page and refs over screenshots and coordinates; take a screenshot when the look matters. \
@@ -135,13 +158,13 @@ pub(super) fn definition() -> ToolDefinition {
                                     "navigate", "read_page", "find", "get_page_text", "screenshot", "zoom",
                                     "left_click", "right_click", "middle_click", "double_click", "triple_click",
                                     "hover", "left_click_drag", "left_mouse_down", "left_mouse_up", "mouse_move",
-                                    "scroll", "scroll_to", "type", "key", "hold_key", "form_input", "wait",
+                                    "scroll", "scroll_to", "type", "key", "hold_key", "form_input", "file_upload", "wait",
                                     "on_dialog", "read_console", "read_network", "javascript_exec", "new_tab", "list_tabs", "switch_tab", "close_tab"
                                 ]
                             },
                             "tab_id": {"type": "integer", "description": "The active tab when left out."},
                             "url": {"type": "string", "description": "For navigate: a URL, or back, forward or reload."},
-                            "target": target("Where a click, hover, drag end, scroll, scroll_to or form_input goes: a ref, or a point in pixels of the screenshot."),
+                            "target": target("Where a click, hover, drag end, scroll, scroll_to, form_input or file_upload goes: a ref, or a point in pixels of the screenshot."),
                             "from": target("Where left_click_drag starts."),
                             "text": {"type": "string", "description": "What to type; for key and hold_key the keys, such as Enter, ctrl+a or \"Tab Tab\"; for on_dialog the answer to a prompt; for javascript_exec an expression, whose value comes back and which may use await."},
                             "modifiers": {"type": "string", "description": "Keys to hold during a click, such as ctrl+shift."},
@@ -153,6 +176,7 @@ pub(super) fn definition() -> ToolDefinition {
                             "filter": {"type": "string", "enum": ["interactive", "all"], "description": "For read_page: interactive lists only what can be used."},
                             "depth": {"type": "integer", "description": "For read_page: how deep to read, 15 when left out."},
                             "ref": {"type": "string", "description": "For read_page: read only this element."},
+                            "paths": {"type": "array", "items": {"type": "string"}, "description": "For file_upload: files, relative to the workspace."},
                             "query": {"type": "string", "description": "For find: words of the element's role or name."},
                             "value": {"description": "For form_input: text, a number, true or false for a checkbox, or an option of a select. For on_dialog: true to accept the page's confirm and prompt dialogs in the rest of this call; they are dismissed otherwise."}
                         },
@@ -179,7 +203,8 @@ pub(super) fn run(driver: &Driver<'_>) -> Result<ToolContent, ToolError> {
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut failed = None;
-    driver.world().lock().dialog_answer = None;
+    let accepts = driver.browser.accepts_dialogs.swap(false, Ordering::AcqRel);
+    driver.world().lock().dialog_answer = accepts.then_some(super::Acceptance { text: None });
     for (index, action) in input.actions.iter().enumerate() {
         match driver
             .perform(action)
@@ -207,11 +232,28 @@ pub(super) fn run(driver: &Driver<'_>) -> Result<ToolContent, ToolError> {
     driver.answer_held();
     lines.extend(driver.notes());
     driver.world().lock().dialog_answer = None;
-    let content = ToolContent::with_images(lines.join("\n"), images);
+    let content =
+        ToolContent::with_images(lines.join("\n"), images).with_tabs(driver.tab_lists.take());
     Ok(match failed {
         Some(completed) => content.stopped_after(completed),
         None => content,
     })
+}
+
+/// `url` as an address bar takes it, which may lack its scheme.
+fn with_scheme(url: &str) -> String {
+    let is_history = matches!(url, "back" | "forward" | "reload");
+    // `localhost:3000` reads as a scheme and a path.
+    let has_scheme = match reqwest::Url::parse(url) {
+        Ok(parsed) => !parsed.scheme().contains('.') && parsed.scheme() != "localhost",
+        Err(_) => url.contains("://"),
+    };
+    if is_history || has_scheme {
+        return url.into();
+    }
+    let host = url.split(['/', ':', '?', '#']).next().unwrap_or_default();
+    let is_local = host == "localhost" || host.ends_with(".localhost") || host == "127.0.0.1";
+    format!("{}://{url}", if is_local { "http" } else { "https" })
 }
 
 fn shortened(text: &str) -> String {
@@ -278,7 +320,7 @@ impl Driver<'_> {
         lines
     }
 
-    fn place(&self, session: &str) -> Result<(String, String), ToolError> {
+    pub(super) fn place(&self, session: &str) -> Result<(String, String), ToolError> {
         let history = self.send(Some(session), "Page.getNavigationHistory", json!({}))?;
         let current = history["currentIndex"]
             .as_u64()
@@ -423,7 +465,8 @@ impl Driver<'_> {
         }
         self.follow_tab(action.tab_id)?;
         if name == "navigate" {
-            let url = action.url.as_deref().ok_or_else(|| missing("url"))?;
+            let url = with_scheme(action.url.as_deref().ok_or_else(|| missing("url"))?);
+            let url = url.as_str();
             let is_move = matches!(url, "back" | "forward" | "reload");
             if is_move {
                 self.connect()?;
@@ -655,6 +698,10 @@ impl Driver<'_> {
                     reason => Err(reason.unwrap_or("The value could not be set").into()),
                 }
             }
+            "file_upload" => {
+                let paths = action.paths.as_deref().ok_or_else(|| missing("paths"))?;
+                done(self.upload(number, session, target()?, paths)?)
+            }
             "wait" => {
                 self.pause(seconds()?);
                 done("Waited.".into())
@@ -704,12 +751,22 @@ impl Driver<'_> {
                 .collect()
         };
         let mut lines = Vec::new();
+        let mut open = Vec::new();
         for (number, session) in tabs {
             let (url, title) = self.shown_place(number, &session)?;
             let mark = if number == active { " (active)" } else { "" };
-            let title = title.map_or("(not allowed yet)".into(), |title| format!("{title:?}"));
-            lines.push(format!("- tab {number}{mark}: {url} {title}"));
+            let shown = title
+                .as_ref()
+                .map_or("(not allowed yet)".into(), |title| format!("{title:?}"));
+            lines.push(format!("- tab {number}{mark}: {url} {shown}"));
+            open.push(OpenTab {
+                id: number,
+                title: title.unwrap_or_else(|| "(not allowed yet)".into()),
+                url,
+                is_active: number == active,
+            });
         }
+        self.tab_lists.borrow_mut().push(open);
         Ok(lines.join("\n"))
     }
 
@@ -886,7 +943,7 @@ impl Driver<'_> {
     }
 
     /// The element called `name` in a tab.
-    fn node(&self, tab: u32, name: &str) -> Result<i64, ToolError> {
+    pub(super) fn node(&self, tab: u32, name: &str) -> Result<i64, ToolError> {
         let mut state = self.world().lock();
         let tab = state.tab(Some(tab))?;
         name.trim_matches(['[', ']'])
@@ -901,7 +958,12 @@ impl Driver<'_> {
 
     /// Where in the viewport `target` is, unless a frame of another site is
     /// there, which would get the input.
-    fn point(&self, tab: u32, session: &str, target: &Target) -> Result<(f64, f64), ToolError> {
+    pub(super) fn point(
+        &self,
+        tab: u32,
+        session: &str,
+        target: &Target,
+    ) -> Result<(f64, f64), ToolError> {
         let point = self.place_of(tab, session, target)?;
         if self.is_web() {
             let is_foreign = self.foreign_frames(session)?.iter().any(|frame| {
@@ -1041,7 +1103,7 @@ impl Driver<'_> {
         Ok(answer["result"]["value"].take())
     }
 
-    fn mouse(
+    pub(super) fn mouse(
         &self,
         session: &str,
         kind: &str,
@@ -1120,7 +1182,7 @@ const SET_VALUE: &str = "function (value) {
     if (this.checked !== value) this.click();
     return this.checked === value ? '' : 'It did not change';
   }
-  if (this instanceof HTMLInputElement && this.type === 'file') return 'Files cannot be chosen here';
+  if (this instanceof HTMLInputElement && this.type === 'file') return 'It takes files, which file_upload gives it';
   if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
     const kind = this instanceof HTMLInputElement ? HTMLInputElement : HTMLTextAreaElement;
     this.focus();

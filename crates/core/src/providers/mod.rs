@@ -7,6 +7,7 @@ pub(crate) mod openai_responses;
 pub(crate) mod sse;
 #[cfg(test)]
 pub(crate) mod test_server;
+pub(crate) mod toolset;
 
 use crate::conversation::{AgentMessageRequest, AgentMessageResponse};
 use crate::models::{ModelConfig, ProviderConfig, Wire};
