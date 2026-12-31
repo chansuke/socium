@@ -81,13 +81,9 @@ fn open_tab_with_patience(
     // Keep the listener running while waiting for the command response.
     let target: Result<String, ToolError> = (|| {
         let made = connection
-            .call(
-                None,
-                "Target.createTarget",
-                new_window(),
-                patience,
-                &|| control.is_cancelled(),
-            )
+            .call(None, "Target.createTarget", new_window(), patience, &|| {
+                control.is_cancelled()
+            })
             .map_err(|err| err.to_string())?;
         let target = made["targetId"]
             .as_str()
@@ -368,7 +364,9 @@ mod tests {
                 "Target.detachFromTarget" => {
                     let session = command["params"]["sessionId"].as_str().unwrap();
                     assert!(
-                        detached.iter().any(|target| session == format!("s-{target}")),
+                        detached
+                            .iter()
+                            .any(|target| session == format!("s-{target}")),
                         "unexpected detach: {command}"
                     );
                 }
@@ -384,7 +382,9 @@ mod tests {
                 _ => {
                     // No setup on the user's session, even transiently.
                     assert!(
-                        expected.iter().any(|target| session == format!("s-{target}")),
+                        expected
+                            .iter()
+                            .any(|target| session == format!("s-{target}")),
                         "unowned session was configured: {command}"
                     );
                 }

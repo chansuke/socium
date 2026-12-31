@@ -1167,7 +1167,11 @@ impl World {
 /// Release one unowned session without enabling any page domains.
 fn let_go(connection: &Connection, session: &str) {
     connection.send(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
-    connection.send(None, "Target.detachFromTarget", json!({"sessionId": session}));
+    connection.send(
+        None,
+        "Target.detachFromTarget",
+        json!({"sessionId": session}),
+    );
 }
 
 /// Holds back the requests of a page, frame or worker before it runs. In a
