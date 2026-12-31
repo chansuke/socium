@@ -5,8 +5,40 @@ use crate::providers::{
 };
 use std::collections::VecDeque;
 use std::fs;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// A port of 127.0.0.1 that refuses connections. The port of a closed
+/// listener would do so only until a test beside this one gets it.
+pub(crate) struct RefusingPort {
+    pub(crate) port: u16,
+    /// A connection made from the port, which keeps it taken.
+    _from: TcpStream,
+    _to: TcpListener,
+}
+
+impl RefusingPort {
+    pub(crate) fn new() -> Self {
+        let to = TcpListener::bind("127.0.0.1:0").unwrap();
+        let from = TcpStream::connect(to.local_addr().unwrap()).unwrap();
+        Self {
+            port: from.local_addr().unwrap().port(),
+            _from: from,
+            _to: to,
+        }
+    }
+}
+
+#[test]
+fn a_refusing_port_is_taken_and_refuses() {
+    let refusing = RefusingPort::new();
+    let address = ("127.0.0.1", refusing.port);
+    let refused = TcpStream::connect(address).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    let taken = TcpListener::bind(address).unwrap_err();
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+}
 
 /// A gradient of this size, encoded as `format`.
 pub(crate) fn encoded_image(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {

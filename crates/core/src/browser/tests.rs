@@ -484,10 +484,9 @@ fetch('https://example.com/').then(() => 'reached', () => 'refused').then(t => b
     );
     assert_eq!((app.asked(), api.asked()), before);
 
-    let none = TcpListener::bind("127.0.0.1:0").unwrap();
-    let free = none.local_addr().unwrap();
-    drop(none);
-    let failed = fixture.act(json!([{"action": "navigate", "url": format!("http://{free}/")}]));
+    let none = crate::test_support::RefusingPort::new();
+    let nowhere = format!("http://127.0.0.1:{}/", none.port);
+    let failed = fixture.act(json!([{"action": "navigate", "url": nowhere}]));
     assert!(failed.contains("ask the user to start it"), "{failed}");
 }
 

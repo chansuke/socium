@@ -171,9 +171,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dir = data_dir(listener.local_addr().unwrap().port());
         // Left behind by a Chrome that has ended.
-        let gone = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stale = data_dir(gone.local_addr().unwrap().port());
-        drop(gone);
+        let gone = crate::test_support::RefusingPort::new();
+        let stale = data_dir(gone.port);
         let served = std::thread::spawn(move || {
             let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
             let Message::Text(text) = socket.read().unwrap() else {
