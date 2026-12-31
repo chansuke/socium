@@ -23,7 +23,7 @@ Assistant replies are shown as Markdown on both clients. Links open only for abs
 
 To let the model use the host's desktop, add `--computer` to `npm run start:clients` and enable `[computer]` in `config.toml` ([desktop control](usage.md#desktop-control)). Only whoever starts the gateway can turn it on. Every connected client can then answer its questions and stop the turn. A question about an application on the screen comes with a picture of the screen that shows it. The model does not get that picture, and the host removes it once someone answered.
 
-To let it use websites, add `--browser` and enable `[browser]` in the same way ([using websites](usage.md#using-websites)). Connected clients answer its questions too, but the browser's window opens on the host, so log in to sites there.
+To let it use websites, add `--browser` and enable `[browser]` in the same way ([using websites](usage.md#using-websites)). Connected clients answer its questions too, but the browser's window opens on the host, so log in to sites there. With `profile = "attached"` in `config.toml`, it uses [your own Chrome](usage.md#your-own-chrome) on the host, and Chrome's question about the connection is answered there too.
 
 Screenshots and other pictures that tools return are shown with their tool call. The latest are open from the start. The gateway sends a picture only to a client with a valid token, from `GET /api/images/<file>`, and only from the open conversation. The mobile app gets a smaller copy (`?size=small`) and keeps it in memory only.
 

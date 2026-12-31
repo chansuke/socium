@@ -224,7 +224,7 @@ async fn main() -> Result<()> {
         .transpose()
         .map_err(|err| eyre!(err.to_string()))?;
     let web = browser
-        .then(|| agent.set_browser(true))
+        .map(|switch| agent.set_browser(switch))
         .transpose()
         .map_err(|err| eyre!(err.to_string()))?;
     let mut app = App::new(agent)?;

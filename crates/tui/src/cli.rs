@@ -1,6 +1,7 @@
 //! Command-line flags: which session to open, and whether to run one
 //! prompt without the terminal UI; or the `models import` or `mcp`
 //! subcommand.
+use socium_core::{BrowserProfile, BrowserSwitch};
 
 /// The parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -12,8 +13,8 @@ pub(crate) struct Args {
     pub(crate) skip_permissions: bool,
     /// `--computer`: start with desktop control on.
     pub(crate) computer: bool,
-    /// `--browser`: start with the web on.
-    pub(crate) browser: bool,
+    /// `--browser[=PROFILE]`: start with the web on.
+    pub(crate) browser: Option<BrowserSwitch>,
 }
 
 /// `-p [PROMPT] [--output-format FMT]`.
@@ -101,8 +102,11 @@ pub(crate) fn usage(program: &str) -> String {
                               rules and the sandbox still apply. Desktop\n                     \
                               control and websites ask all the same.\n      \
                --computer    Start with desktop control on, as /computer does\n      \
-               --browser     Start with the web on, as /browser does. With -p,\n                     \
-                              only browser.allow_origins of config.toml opens\n  \
+               --browser[=attached|isolated]\n                     \
+                              Start with the web on, as /browser does: in your\n                     \
+                              own Chrome, or in one of Socium's. With -p, only\n                     \
+                              browser.allow_origins of config.toml opens, and\n                     \
+                              never in your own\n  \
            -h, --help         Show this help\n  \
            -V, --version      Show the version\n\
          \n\
@@ -130,7 +134,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions: false,
             computer: false,
-            browser: false,
+            browser: None,
         });
     }
     if args.first().is_some_and(|arg| arg == "models") {
@@ -139,7 +143,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions: false,
             computer: false,
-            browser: false,
+            browser: None,
         });
     }
     let mut args = args.into_iter().peekable();
@@ -149,7 +153,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             print: None,
             skip_permissions: false,
             computer: false,
-            browser: false,
+            browser: None,
         });
     }
     let mut launch = None;
@@ -158,7 +162,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     let mut format = None;
     let mut skip_permissions = false;
     let mut computer = false;
-    let mut browser = false;
+    let mut browser = None;
     let set = |next: Launch, launch: &mut Option<Launch>| match launch {
         Some(Launch::Help) => Ok(()),
         Some(_) if next != Launch::Help => {
@@ -180,7 +184,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
             "-p" | "--print" => print = true,
             "--dangerously-skip-permissions" => skip_permissions = true,
             "--computer" => computer = true,
-            "--browser" => browser = true,
+            "--browser" => browser = Some(BrowserSwitch::On),
             "--output-format" => {
                 let value = args
                     .next()
@@ -193,6 +197,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
                     set(Launch::Resume(Some(id.to_string())), &mut launch)?;
                 } else if let Some(value) = arg.strip_prefix("--output-format=") {
                     format = Some(output_format(value)?);
+                } else if let Some(name) = arg.strip_prefix("--browser=") {
+                    let named = BrowserSwitch::named(name)
+                        .filter(|switch| matches!(switch, BrowserSwitch::With(_)));
+                    browser =
+                        Some(named.ok_or("--browser= takes attached or isolated".to_string())?);
                 } else {
                     return Err(format!("Unexpected argument '{arg}'"));
                 }
@@ -217,6 +226,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Stri
     }
     if computer {
         return Err("--computer cannot be used with --print: no one could answer".to_string());
+    }
+    if browser == Some(BrowserSwitch::With(BrowserProfile::Attached)) {
+        return Err(
+            "--browser=attached cannot be used with --print: no one could answer".to_string(),
+        );
     }
     if launch == Launch::Resume(None) {
         return Err("--print cannot open the session picker; give --resume an ID".to_string());
@@ -347,7 +361,7 @@ mod tests {
                 print,
                 skip_permissions: false,
                 computer: false,
-                browser: false,
+                browser: None,
             })
         };
         assert_eq!(
@@ -366,7 +380,7 @@ mod tests {
                 print: print(Some("go on"), OutputFormat::Text),
                 skip_permissions: false,
                 computer: false,
-                browser: false,
+                browser: None,
             })
         );
         assert_eq!(
@@ -428,9 +442,22 @@ mod tests {
 
     #[test]
     fn the_web_starts_on_where_asked_also_without_a_terminal() {
-        assert!(!printed(&[]).unwrap().browser);
-        assert!(printed(&["-c", "--browser"]).unwrap().browser);
-        assert!(printed(&["--browser", "-p", "q"]).unwrap().browser);
+        let browser = |args: &[&str]| printed(args).map(|args| args.browser);
+        let attached = Some(BrowserSwitch::With(BrowserProfile::Attached));
+        let isolated = Some(BrowserSwitch::With(BrowserProfile::Isolated));
+        assert_eq!(browser(&[]), Ok(None));
+        assert_eq!(browser(&["-c", "--browser"]), Ok(Some(BrowserSwitch::On)));
+        assert_eq!(
+            browser(&["--browser", "-p", "q"]),
+            Ok(Some(BrowserSwitch::On))
+        );
+        assert_eq!(browser(&["--browser=attached"]), Ok(attached));
+        assert_eq!(browser(&["--browser=isolated", "-p", "q"]), Ok(isolated));
+        // Chrome asks the user, and no one is there.
+        assert!(browser(&["--browser=attached", "-p", "q"]).is_err());
+        for wrong in ["--browser=", "--browser=off", "--browser=mine"] {
+            assert!(browser(&[wrong]).is_err(), "{wrong}");
+        }
     }
 
     #[test]
@@ -500,7 +527,7 @@ mod tests {
                 print: None,
                 skip_permissions: false,
                 computer: false,
-                browser: false,
+                browser: None,
             })
         };
         assert_eq!(

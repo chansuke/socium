@@ -35,7 +35,7 @@ pub use conversation::ImageRef;
 pub use execution::SANDBOX_DESCRIPTION;
 pub use images::{ImageFile, ImageFiles};
 pub use session::{SessionStart, SessionSummary};
-pub use settings::{ApprovalMode, Settings};
+pub use settings::{ApprovalMode, BrowserProfile, BrowserSwitch, Settings};
 pub use transcript::{TranscriptEntry, TranscriptRole};
 pub use usage::SessionUsage;
 pub mod agent;
@@ -1180,33 +1180,48 @@ impl AgentService {
         })
     }
 
-    /// Whether the user lets the model use sites of the web.
-    pub fn browser_enabled(&self) -> bool {
-        self.browser
-            .as_ref()
-            .is_some_and(|browser| browser.has_web())
+    /// Whose Chrome opens sites of the web for the model, if the user lets
+    /// it use them.
+    pub fn browser_profile(&self) -> Option<BrowserProfile> {
+        self.browser.as_ref()?.web_profile()
     }
 
     /// Lets the model use sites of the web in this session, or ends it
     /// (ADR 27), and returns what to tell the user. The tools sent to the
     /// model stay the same.
-    pub fn set_browser(&mut self, on: bool) -> Result<String, AgentError> {
+    pub fn set_browser(&mut self, switch: BrowserSwitch) -> Result<String, AgentError> {
         let refuse = |reason: String| AgentError::from(Error::other(reason));
-        if on == self.browser_enabled() {
-            let state = if on { "on" } else { "off" };
-            return Ok(format!("The web is already {state}"));
+        let before = self.browser_profile();
+        if switch == BrowserSwitch::Off && before.is_none() {
+            return Ok("The web is already off".into());
         }
         let browser = self.browser.as_ref().ok_or_else(|| {
             refuse("The browser is not enabled: set enabled = true under [browser] in config.toml and restart".into())
         })?;
-        browser.set_web(on).map_err(refuse)?;
-        if !on {
-            self.control.revoke_sites();
+        let profile = match switch {
+            BrowserSwitch::Off => None,
+            BrowserSwitch::On => Some(before.unwrap_or_else(|| browser.preferred_profile())),
+            BrowserSwitch::With(profile) => Some(profile),
+        };
+        if profile == before {
+            return Ok("The web is already on".into());
         }
-        Ok(if on {
-            "The web is on. The model asks before it reads a site and before it clicks or types on one, in a browser window of Socium's own. Log in there yourself where a site needs it: the model fills in no passwords. /browser off closes it".into()
-        } else {
-            "The web is off, and no site is allowed any more. Logins stay in Socium's browser profile".into()
+        browser.set_web(profile).map_err(refuse)?;
+        // What the user allowed holds for the logins they allowed it with.
+        self.control.revoke_sites();
+        Ok(match (profile, before) {
+            (Some(BrowserProfile::Isolated), _) => {
+                "The web is on. The model asks before it reads a site and before it clicks or types on one, in a browser window of Socium's own. Log in there yourself where a site needs it: the model fills in no passwords. /browser off closes it".into()
+            }
+            (Some(BrowserProfile::Attached), _) => {
+                "The web is on, in your own Chrome with your logins. If you have not yet, open chrome://inspect/#remote-debugging there and allow remote debugging. Chrome asks you once the model first opens a site. The connection reaches all of that Chrome; Socium keeps the model to the tabs it opens, and asks before it reads a site and before it clicks or types on one. /browser off ends the connection".into()
+            }
+            (None, Some(BrowserProfile::Attached)) => {
+                "The web is off, and no site is allowed any more. Your Chrome is let go; the tabs Socium opened in it stay".into()
+            }
+            (None, _) => {
+                "The web is off, and no site is allowed any more. Logins stay in Socium's browser profile".into()
+            }
         })
     }
 
@@ -2382,7 +2397,7 @@ mod tests {
     use crate::providers::TokenUsage;
     use crate::providers::anthropic::AnthropicProvider;
     use crate::test_support::{ScriptedProvider, make_temp_dir, text_provider_response};
-    use crate::{AgentService, TranscriptEntry, TranscriptRole};
+    use crate::{AgentService, BrowserProfile, BrowserSwitch, TranscriptEntry, TranscriptRole};
     use serde_json::json;
 
     #[test]
@@ -3182,7 +3197,10 @@ mod tests {
         let requests = provider.recorded_requests.clone();
         let mut service =
             service_with_scripted_provider(workspace.path(), provider, Vec::new(), None);
-        let refused = service.set_browser(true).unwrap_err().to_string();
+        let refused = service
+            .set_browser(BrowserSwitch::On)
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("[browser]"), "{refused}");
         let state = home.path().display().to_string();
         let path = format!(
@@ -3204,8 +3222,8 @@ mod tests {
         let control = service.task_control();
         control.enable_interactive_approval();
         let mut asked = Vec::new();
-        for on in [false, true] {
-            service.set_browser(on).unwrap();
+        for switch in [BrowserSwitch::Off, BrowserSwitch::On] {
+            service.set_browser(switch).unwrap();
             service
                 .submit_with_progress("look".into(), |event| {
                     if let crate::AgentProgress::ApprovalRequested {
@@ -3226,7 +3244,17 @@ mod tests {
             access: crate::access::SiteAccess::Operate,
         });
         control.grant(site.clone());
-        service.set_browser(false).unwrap();
+        // Leave given for one set of logins is none for another.
+        assert_eq!(service.browser_profile(), Some(BrowserProfile::Isolated));
+        service
+            .set_browser(BrowserSwitch::With(BrowserProfile::Attached))
+            .unwrap();
+        assert_eq!(service.browser_profile(), Some(BrowserProfile::Attached));
+        assert!(!control.is_granted(&site), "a site outlived the profile");
+        control.grant(site.clone());
+        service.set_browser(BrowserSwitch::On).unwrap();
+        assert_eq!(service.browser_profile(), Some(BrowserProfile::Attached));
+        service.set_browser(BrowserSwitch::Off).unwrap();
         assert!(!control.is_granted(&site), "a site outlived the switch");
 
         let requests = requests.lock().unwrap();

@@ -270,6 +270,31 @@ display.
 `socium -p --browser` has no one to ask, so it opens only the sites in
 [`allow_origins`](configuration.md#browser).
 
+### Your own Chrome
+
+`/browser attached`, or `socium --browser=attached`, uses the Chrome you already
+run, with your logins and extensions, in place of the second one. It needs
+Chrome 144 or later.
+
+1. Open `chrome://inspect/#remote-debugging` in your Chrome and allow remote
+   debugging.
+2. Type `/browser attached` in Socium.
+3. When the model first opens a site, Chrome asks whether to allow the
+   connection. Socium waits up to two minutes for your answer.
+
+Socium opens its tabs in a window of their own and asks about each site as
+above. It does not look at your tabs, and your downloads go on as usual. Chrome
+shows a banner as long as the connection lasts, which is until `/browser off`,
+`/browser isolated` or the end of Socium. The tabs Socium opened stay.
+
+- The connection itself reaches everything in that Chrome. Only Socium keeps the
+  model to its own tabs, so use `/browser isolated` where you do not need your
+  logins.
+- Where you allow it to operate, the model acts with your accounts. Chrome may
+  fill in a saved password, and the model can then send that form, though it
+  does not see the password.
+- `socium -p` never uses your own Chrome.
+
 ## Desktop control
 
 With `enabled = true` under `[computer]` in `config.toml`, `/computer` lets the

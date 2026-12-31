@@ -409,6 +409,17 @@ impl Server {
         !asked.is_empty()
     }
 
+    /// The same for one path.
+    pub(super) fn is_asked_for(&self, path: &str) -> bool {
+        let has_come = |asked: &Vec<String>| asked.iter().any(|one| one == path);
+        let asked = self.asked.lock().unwrap();
+        let (asked, _) = self
+            .arrived
+            .wait_timeout_while(asked, Duration::from_secs(10), |asked| !has_come(asked))
+            .unwrap();
+        has_come(&asked)
+    }
+
     pub(super) fn asked(&self) -> usize {
         self.asked.lock().unwrap().len()
     }

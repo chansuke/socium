@@ -111,6 +111,9 @@ enabled = false
 # with a profile of Socium's own, and ask one by one. The model reads and
 # operates those in allow_origins without asking; those in deny_origins are
 # refused.
+# "attached" opens them in the Chrome you run instead, with your logins, once
+# you allow it at chrome://inspect/#remote-debugging.
+# profile = "isolated"
 # allow_origins = ["https://docs.example.com"]
 # deny_origins = ["https://bank.example.com"]
 

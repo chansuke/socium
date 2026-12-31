@@ -108,7 +108,7 @@ where
             // so they do not ask. Which site of the web a page goes to is
             // known only while it runs, so the browser asks by itself, in
             // every mode (ADR 27).
-            let authorization = if browser.has_web() {
+            let authorization = if browser.web_profile().is_some() {
                 crate::constants::APPROVED_PER_SITE
             } else {
                 crate::constants::ALLOWED_BY_POLICY

@@ -57,6 +57,26 @@ pub(crate) fn browser_profile_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Op
     Some(state_dir(lookup)?.join("browser-profile"))
 }
 
+/// Where Google Chrome and Chromium keep the user's own data by default.
+pub(crate) fn chrome_data_dirs(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let absolute = |name: &str| {
+        lookup(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let (parent, names) = if cfg!(target_os = "macos") {
+        let parent = absolute("HOME").map(|home| home.join("Library/Application Support"));
+        (parent, ["Google/Chrome", "Chromium"])
+    } else {
+        let parent = absolute("XDG_CONFIG_HOME")
+            .or_else(|| absolute("HOME").map(|home| home.join(".config")));
+        (parent, ["google-chrome", "chromium"])
+    };
+    parent
+        .map(|parent| names.map(|name| parent.join(name)).to_vec())
+        .unwrap_or_default()
+}
+
 fn state_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let state_home = lookup("XDG_STATE_HOME")
         .map(PathBuf::from)

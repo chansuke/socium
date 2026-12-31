@@ -19,7 +19,9 @@
 //! it, unless `--dangerously-skip-permissions` lets every call run. Ctrl+C, or standard output closing, cancels the turn.
 use crate::cli::{OutputFormat, Print};
 use serde_json::{Value, json};
-use socium_core::{AgentError, AgentProgress, AgentService, SessionStart};
+use socium_core::{
+    AgentError, AgentProgress, AgentService, BrowserProfile, BrowserSwitch, SessionStart,
+};
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 
@@ -39,7 +41,7 @@ pub(crate) async fn main(
     start: SessionStart,
     print: Print,
     skip_permissions: bool,
-    browser: bool,
+    browser: Option<BrowserSwitch>,
 ) -> i32 {
     let stdin = if std::io::stdin().is_terminal() {
         String::new()
@@ -68,8 +70,10 @@ pub(crate) async fn main(
     let mut agent = match AgentService::from_current_dir(start)
         .and_then(|mut agent| agent.wait_for_sandbox().map(|()| agent))
         .and_then(|mut agent| {
-            if browser {
-                agent.set_browser(true)?;
+            // Never the user's own Chrome, whatever config.toml prefers: no
+            // one is here to answer it.
+            if browser.is_some() {
+                agent.set_browser(BrowserSwitch::With(BrowserProfile::Isolated))?;
             }
             Ok(agent)
         }) {

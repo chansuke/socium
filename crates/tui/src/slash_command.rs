@@ -96,7 +96,7 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "browser",
-        description: "Let the model use websites in a browser of its own, asking for each; /browser off ends it",
+        description: "Let the model use websites, asking for each; attached uses your own Chrome, and off ends it",
         action: SlashAction::Browser,
         takes_argument: true,
     },
