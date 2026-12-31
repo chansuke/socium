@@ -147,8 +147,12 @@ struct State {
     /// The frames that run in a process of their own: by their session, that
     /// of the page or frame around them and their ID.
     frames: HashMap<String, (String, String)>,
-    /// Whether Socium opens a tab. Others in a web Chrome are the user's.
+    /// Bootstrap/explicit opens in a Chrome that Socium started.
     expects_tab: bool,
+    /// Never use the URL heuristic in the user's Chrome.
+    attached_mode: bool,
+    /// Exactly one explicit createTarget may be in flight on this connection.
+    attached_open: Option<AttachedOpen>,
     /// What the running Chrome was started for.
     reach: Reach,
     /// How many were started. One that was stopped may still be heard.
@@ -169,6 +173,14 @@ struct State {
     dialog_answer: Option<Acceptance>,
     /// The workspace files pages were given, as they were then.
     shown: HashMap<PathBuf, FileVersion>,
+}
+
+#[derive(Default)]
+struct AttachedOpen {
+    /// The authoritative ID from the createTarget response, once received.
+    target: Option<String>,
+    /// (targetId, sessionId) for unclassified early attachments.
+    deferred: Vec<(String, String)>,
 }
 
 struct Acceptance {
@@ -655,9 +667,7 @@ impl BrowserControl {
             &env,
             profile.path(),
             move |connection, event| {
-                if hearing.lock().starts == this_start {
-                    hearing.hear(connection, &event);
-                }
+                hearing.hear(connection, &event, this_start);
             },
         )
         .map_err(|err| err.to_string())?;
@@ -754,6 +764,10 @@ impl World {
         let mut state = self.lock();
         state.reach = reach;
         state.starts += 1;
+        state.expects_tab = false;
+        state.attached_mode = false;
+        // The old connection has ended (or is being dropped), releasing its sessions.
+        state.attached_open = None;
         state.tabs.clear();
         state.owners.clear();
         state.frames.clear();
@@ -786,32 +800,137 @@ impl World {
         }
     }
 
+    /// Adopt a confirmed page. Keep the state lock through setup and registration
+    /// so a listener cannot observe an unregistered page after it is resumed.
+    fn adopt_page(
+        &self,
+        state: &mut State,
+        connection: &Connection,
+        target: String,
+        session: String,
+    ) {
+        set_up(connection, &session, true, self.sites.is_some());
+        state.expects_tab = false;
+        let number = self.last_tab.fetch_add(1, Ordering::Relaxed) + 1;
+        state.add_tab(number, target, session);
+    }
+
+    /// Correlate the response with every early attachment, not the first blank page.
+    fn complete_attached_open(
+        &self,
+        connection: &Connection,
+        starts: u64,
+        target: &str,
+        patience: Duration,
+        control: &TaskControl,
+    ) -> Result<(), ToolError> {
+        let mut state = self.lock();
+        if state.starts != starts {
+            return Err("Chrome changed while opening a tab".into());
+        }
+        let open = state.attached_open.as_mut().ok_or("No pending tab open")?;
+        open.target = Some(target.to_string());
+        let deferred = std::mem::take(&mut open.deferred);
+        for (candidate, session) in deferred {
+            if candidate == target && !state.tabs.iter().any(|tab| tab.target == target) {
+                self.adopt_page(&mut state, connection, candidate, session);
+            } else if !state.tabs.iter().any(|tab| tab.session == session) {
+                let_go(connection, &session);
+            }
+        }
+        self.changed.notify_all();
+
+        // Wait and clear the expectation under the same lock, including when
+        // the attachment never arrives. A late event cannot adopt a page
+        // after the operation has failed, or satisfy the next operation.
+        let deadline = Instant::now() + patience;
+        let result = loop {
+            if state.starts != starts {
+                return Err("Chrome changed while opening a tab".into());
+            }
+            if state.tabs.iter().any(|tab| tab.target == target) {
+                break Ok(());
+            }
+            if control.is_cancelled() || Instant::now() >= deadline {
+                break Err("Chrome opened no tab for Socium".into());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, TICK)
+                .unwrap_or_else(|err| err.into_inner())
+                .0;
+        };
+        state.attached_open = None;
+        self.changed.notify_all();
+        result
+    }
+
+    /// If createTarget did not give an ID, release every unclassified session.
+    fn abort_attached_open(&self, connection: &Connection, starts: u64) {
+        let mut state = self.lock();
+        if state.starts == starts
+            && let Some(open) = state.attached_open.take()
+        {
+            for (_, session) in open.deferred {
+                let_go(connection, &session);
+            }
+            self.changed.notify_all();
+        }
+    }
+
     /// Takes in what Chrome reports. Runs on the thread that listens to it.
-    fn hear(&self, connection: &Connection, event: &Event<'_>) {
+    fn hear(&self, connection: &Connection, event: &Event<'_>, starts: u64) {
+        if self.lock().starts != starts {
+            return;
+        }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
         match event.method {
             "Target.attachedToTarget" => {
                 let info = &event.params["targetInfo"];
                 let session = text(&event.params["sessionId"]);
                 let is_page = info["type"] == "page";
-                if is_page && self.sites.is_some() && !self.lock().is_own(info) {
-                    // One the user opened: let it go without a look.
-                    connection.send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}));
-                    connection.send(
-                        None,
-                        "Target.detachFromTarget",
-                        json!({"sessionId": session}),
-                    );
+                let mut state = self.lock();
+                // Check the connection generation under the same lock as ownership.
+                if state.starts != starts {
                     return;
                 }
-                set_up(connection, &session, is_page, self.sites.is_some());
-                // Only now, so what an action sends comes after the setup.
-                let mut state = self.lock();
                 if is_page {
-                    state.expects_tab = false;
-                    let number = self.last_tab.fetch_add(1, Ordering::Relaxed) + 1;
-                    state.add_tab(number, text(&info["targetId"]), session);
-                } else if let Some(parent) = event.session {
+                    let target = text(&info["targetId"]);
+                    if state.attached_mode {
+                        // Repeated notifications must not add a second Tab for the same target.
+                        if state.tabs.iter().any(|tab| tab.session == session) {
+                            return;
+                        }
+                        if state.tabs.iter().any(|tab| tab.target == target) {
+                            let_go(connection, &session);
+                            return;
+                        }
+                    }
+                    if self.sites.is_some() && !state.is_own(info) {
+                        if state.attached_mode
+                            && info["openerId"].as_str().is_none()
+                            && !target.is_empty()
+                            && !session.is_empty()
+                            && let Some(open) = state.attached_open.as_mut()
+                            && open.target.is_none()
+                        {
+                            // The create response may follow this event. Do not enable
+                            // any domains or resume this candidate until correlation.
+                            if !open.deferred.iter().any(|(_, seen)| seen == &session) {
+                                open.deferred.push((target, session));
+                            }
+                            self.changed.notify_all();
+                        } else {
+                            let_go(connection, &session);
+                        }
+                        return;
+                    }
+                    self.adopt_page(&mut state, connection, target, session);
+                } else {
+                    set_up(connection, &session, false, self.sites.is_some());
+                    let Some(parent) = event.session else {
+                        return;
+                    };
                     let is_frame = info["type"] == "iframe";
                     if is_frame {
                         let frame = (parent.to_string(), text(&info["targetId"]));
@@ -828,6 +947,12 @@ impl World {
             "Target.detachedFromTarget" => {
                 let session = text(&event.params["sessionId"]);
                 let mut state = self.lock();
+                if state.starts != starts {
+                    return;
+                }
+                if let Some(open) = state.attached_open.as_mut() {
+                    open.deferred.retain(|(_, candidate)| candidate != &session);
+                }
                 state.tabs.retain(|tab| tab.session != session);
                 state.held.retain(|held| held.session != session);
                 state.owners.remove(&session);
@@ -1039,6 +1164,12 @@ impl World {
     }
 }
 
+/// Release one unowned session without enabling any page domains.
+fn let_go(connection: &Connection, session: &str) {
+    connection.send(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
+    connection.send(None, "Target.detachFromTarget", json!({"sessionId": session}));
+}
+
 /// Holds back the requests of a page, frame or worker before it runs. In a
 /// page of the web, only those that open a document.
 fn set_up(connection: &Connection, session: &str, is_page: bool, is_web: bool) {
@@ -1085,8 +1216,18 @@ impl State {
     /// Whether a new page is Socium's: one it opened, or one its pages did.
     fn is_own(&self, info: &Value) -> bool {
         let opener = info["openerId"].as_str();
-        opener.is_some_and(|opener| self.tabs.iter().any(|tab| tab.target == opener))
-            || (opener.is_none() && self.expects_tab && info["url"] == "about:blank")
+        if opener.is_some_and(|opener| self.tabs.iter().any(|tab| tab.target == opener)) {
+            return true;
+        }
+        if self.attached_mode {
+            return info["targetId"].as_str().is_some_and(|target| {
+                self.attached_open
+                    .as_ref()
+                    .and_then(|open| open.target.as_deref())
+                    == Some(target)
+            });
+        }
+        opener.is_none() && self.expects_tab && info["url"] == "about:blank"
     }
 
     /// What the user allowed once for the page in `tab`.
