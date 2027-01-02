@@ -9,7 +9,7 @@ jar="$work/tla2tools.jar"
 # v1.8.0's tla2tools.jar asset digest from the official GitHub release.
 # Keep a pinned digest even if the release asset is replaced.
 version=1.8.0
-digest=649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf
+digest=31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c
 if [[ -n "${TLA2TOOLS_JAR:-}" ]]; then
   cp -- "$TLA2TOOLS_JAR" "$jar"
 else
