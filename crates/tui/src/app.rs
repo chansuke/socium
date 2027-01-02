@@ -7,9 +7,11 @@ use crate::pane_slot::{PaneSlot, SlotView};
 use crate::rewind_picker::RewindPicker;
 use crate::session_picker::SessionPicker;
 use crate::slash_command::{self, SlashAction, SlashCommand};
+use crate::theme_picker::{self, ThemePicker};
 use crate::timeline::TimelineModel;
 use crate::transcript::{ChatEntry, Speaker, transcript_entries_to_chat_entries};
 use crate::view::text_layout::{help_text, truncate_text};
+use crate::view::theme::Theme;
 use color_eyre::{Result, eyre::eyre};
 use ratatui::{
     DefaultTerminal,
@@ -53,6 +55,10 @@ pub(crate) struct App {
     pub(crate) pending_task: Option<PendingTask>,
     pub(crate) approval: Option<ApprovalPrompt>,
     pub(crate) model_picker: Option<ModelPicker>,
+    pub(crate) theme: &'static Theme,
+    /// Where a chosen theme is saved; `None` keeps it for this run only.
+    pub(crate) theme_path: Option<PathBuf>,
+    pub(crate) theme_picker: Option<ThemePicker>,
     pub(crate) session_picker: Option<SessionPicker>,
     pub(crate) rewind_picker: Option<RewindPicker>,
     pub(crate) input_history: input_history::InputSession,
@@ -87,6 +93,8 @@ impl App {
         let history_path =
             socium_core::workspace_state_path(&env::current_dir()?, INPUT_HISTORY_FILE_NAME)?;
         let input_history = input_history::InputSession::load(history_path)?;
+        let theme_path = theme_picker::saved_theme_path();
+        let (theme, theme_warning) = theme_picker::load_theme(theme_path.as_deref());
 
         let mut app = Self {
             agent: Some(agent),
@@ -109,6 +117,9 @@ impl App {
             pending_task: None,
             approval: None,
             model_picker: None,
+            theme,
+            theme_path,
+            theme_picker: None,
             session_picker: None,
             rewind_picker: None,
             input_history,
@@ -119,7 +130,7 @@ impl App {
             follow_up: None,
         };
         app.load_session_view();
-        for body in warnings {
+        for body in warnings.into_iter().chain(theme_warning) {
             app.push_message(Speaker::System, body);
         }
         Ok(app)
@@ -185,6 +196,9 @@ impl App {
             pending_task: None,
             approval: None,
             model_picker: None,
+            theme: &crate::view::theme::THEMES[0],
+            theme_path: None,
+            theme_picker: None,
             session_picker: None,
             rewind_picker: None,
             input_history: input_history::InputSession {
@@ -699,6 +713,10 @@ impl App {
                     self.open_model_picker(choices);
                 }
             },
+            SlashAction::Theme => match argument {
+                Some(name) => self.switch_theme(&name),
+                None => self.open_theme_picker(),
+            },
             SlashAction::Resume => match argument {
                 Some(query) => {
                     if self.resume_session(&query) {
@@ -814,6 +832,7 @@ impl App {
             if matches!(self.input_mode, InputMode::Editing)
                 && self.approval.is_none()
                 && self.model_picker.is_none()
+                && self.theme_picker.is_none()
                 && self.session_picker.is_none()
                 && self.rewind_picker.is_none()
             {
@@ -836,6 +855,10 @@ impl App {
                 if self.handle_model_picker_key(key.code) {
                     return Ok(SubmitAction::Compact);
                 }
+                return Ok(SubmitAction::None);
+            }
+            if key.kind == KeyEventKind::Press && self.theme_picker.is_some() {
+                self.handle_theme_picker_key(key.code);
                 return Ok(SubmitAction::None);
             }
             if key.kind == KeyEventKind::Press && self.handle_slot_key(key.code, key.modifiers) {
@@ -880,7 +903,7 @@ impl App {
                 },
                 InputMode::Editing if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Tab => {
-                        self.complete_model_alias();
+                        let _ = self.complete_model_alias() || self.complete_theme_name();
                     }
                     KeyCode::Enter if self.enter_wants_newline(key.modifiers) => {
                         self.insert_newline();

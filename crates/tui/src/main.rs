@@ -17,6 +17,7 @@ mod scenario;
 mod session_picker;
 mod slash_command;
 mod subagents;
+mod theme_picker;
 mod timeline;
 mod transcript;
 mod view;
