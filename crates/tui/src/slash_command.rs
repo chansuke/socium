@@ -9,6 +9,7 @@ pub(crate) enum SlashAction {
     Computer,
     Browser,
     Model,
+    Theme,
     Resume,
     Rename,
     Rewind,
@@ -56,6 +57,12 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "model",
         description: "Choose the model; /model <alias> switches directly",
         action: SlashAction::Model,
+        takes_argument: true,
+    },
+    SlashCommand {
+        name: "theme",
+        description: "Choose the colors, your terminal's by default; /theme <name> switches directly",
+        action: SlashAction::Theme,
         takes_argument: true,
     },
     SlashCommand {

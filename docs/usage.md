@@ -29,6 +29,12 @@ suggests.
   failed. Commands still wait for the task to end.
 - Press Esc or Ctrl+C during a task to cancel and wait for cleanup. In normal
   mode (after Esc) `q` no longer quits; use `/exit` or Ctrl+C.
+- Socium uses the color scheme of your terminal. `/theme` offers others, such as
+  `solarized-dark` and `solarized-light`, which need a terminal with 24-bit
+  color; `terminal` goes back. Up/Down preview, Enter keeps, Esc cancels, and
+  `/theme <name>` switches directly. The choice applies to every workspace and
+  is saved in `$XDG_STATE_HOME/socium/theme.json` (by default
+  `~/.local/state/socium/theme.json`).
 - The status line shows how much of the input budget is left, the tokens the
   conversation has used and the share read from the prompt cache, and the cost
   when every model used has a `price`.

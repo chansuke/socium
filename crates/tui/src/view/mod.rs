@@ -8,6 +8,7 @@ use crate::app::{App, InputMode};
 use crate::approval::ApprovalPrompt;
 use crate::model_picker::{ModelPicker, model_label};
 use crate::pane_slot::SlotView;
+use crate::theme_picker::ThemePicker;
 use crate::transcript::transcript_window_start;
 use crate::view::text_layout::*;
 use crate::view::theme::*;
@@ -248,6 +249,85 @@ fn model_picker_lines(picker: &ModelPicker, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
+/// The theme picker's contents inside its border, laid out as the model
+/// picker's, with the check on the theme Esc goes back to.
+fn theme_picker_lines(picker: &ThemePicker, width: u16) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(4) as usize;
+    let muted = Style::default().fg(MUTED);
+    let label = |index: usize, theme: &Theme| {
+        let current = theme.name == picker.before.name;
+        let check = if current { " ✔" } else { "" };
+        format!("{}. {}{check}", index + 1, theme.name)
+    };
+    let label_width = THEMES
+        .iter()
+        .enumerate()
+        .map(|(index, theme)| label(index, theme).width())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_text(
+                " Shown as you select. The choice is saved for every session.",
+                inner,
+            ),
+            muted,
+        )),
+        Line::from(""),
+    ];
+    lines.extend(THEMES.iter().enumerate().map(|(index, theme)| {
+        let selected = index == picker.selected;
+        let marker = if selected { "❯" } else { " " };
+        let label = label(index, theme);
+        let head = format!(
+            " {marker} {label}{}  ",
+            " ".repeat(label_width - label.width())
+        );
+        let detail = truncate_text(theme.description, inner.saturating_sub(head.width()));
+        let (head_style, detail_style) = if selected {
+            (
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(TEXT),
+            )
+        } else {
+            (Style::default().fg(TEXT), muted)
+        };
+        Line::from(vec![
+            Span::styled(head, head_style),
+            Span::styled(detail, detail_style),
+        ])
+    }));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " Enter to keep · 1-{} to choose · Esc to go back",
+            THEMES.len()
+        ),
+        muted,
+    )));
+    lines
+}
+
+/// A picker in place of the composer.
+fn draw_composer_picker(
+    frame: &mut Frame,
+    area: Rect,
+    title: &'static str,
+    lines: Vec<Line<'static>>,
+) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(FOCUS_BORDER)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .border_style(Style::default().fg(FOCUS_BORDER))
+        .style(Style::default().bg(BG));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 /// A bordered pane with its title cut to the frame.
 fn draw_pane(frame: &mut Frame, area: Rect, title: &str, focused: bool, text: Text<'static>) {
     let title = truncate_text(title, area.width.saturating_sub(2) as usize);
@@ -268,6 +348,8 @@ impl App {
             approval_lines(prompt, width).len() as u16 + 2
         } else if let Some(picker) = &self.model_picker {
             model_picker_lines(picker, width).len() as u16 + 2
+        } else if let Some(picker) = &self.theme_picker {
+            theme_picker_lines(picker, width).len() as u16 + 2
         } else {
             let lines = self.input.split('\n').count().min(COMPOSER_MAX_LINES);
             COMPOSER_ROWS + lines as u16 - 1
@@ -290,6 +372,7 @@ impl App {
         self.draw_composer(frame, areas.composer);
         self.draw_footer(frame, areas.footer);
         self.draw_slash_popup(frame, areas.composer);
+        self.theme.apply(frame.buffer_mut());
     }
 
     /// Overlays command suggestions directly above the composer.
@@ -526,20 +609,13 @@ impl App {
             return;
         }
         if let Some(picker) = &self.model_picker {
-            let block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .title(Span::styled(
-                    " Select model ",
-                    Style::default()
-                        .fg(FOCUS_BORDER)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .border_style(Style::default().fg(FOCUS_BORDER))
-                .style(Style::default().bg(BG));
-            frame.render_widget(
-                Paragraph::new(model_picker_lines(picker, area.width)).block(block),
-                area,
-            );
+            let lines = model_picker_lines(picker, area.width);
+            draw_composer_picker(frame, area, " Select model ", lines);
+            return;
+        }
+        if let Some(picker) = &self.theme_picker {
+            let lines = theme_picker_lines(picker, area.width);
+            draw_composer_picker(frame, area, " Select theme ", lines);
             return;
         }
         let block = Block::bordered()
