@@ -49,15 +49,10 @@ impl App {
         self.status = Some("Model: ↑↓ select · Enter switch · Esc close".into());
     }
 
-    /// Tab after `/model `: completes the alias, listing the candidates in
-    /// the status line when more than one remains. Returns whether the
-    /// input was a `/model` argument.
+    /// Tab after `/model `: completes the alias. Returns whether the input
+    /// was a `/model` argument.
     pub(crate) fn complete_model_alias(&mut self) -> bool {
-        let Some(partial) = self.input.strip_prefix(MODEL_COMMAND_PREFIX) else {
-            return false;
-        };
-        let partial = partial.trim_start();
-        if partial.contains(char::is_whitespace) {
+        if !self.input.starts_with(MODEL_COMMAND_PREFIX) {
             return false;
         }
         let aliases = self
@@ -71,13 +66,33 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let (completed, matches) = complete_alias(partial, &aliases);
+        self.complete_argument(MODEL_COMMAND_PREFIX, "model alias", || aliases)
+    }
+
+    /// Completes the one word after `prefix` to what the `names` that start
+    /// with it share, listing them in the status line when more than one
+    /// remains. Returns whether the input was such an argument.
+    pub(crate) fn complete_argument(
+        &mut self,
+        prefix: &str,
+        kind: &str,
+        names: impl FnOnce() -> Vec<String>,
+    ) -> bool {
+        let Some(partial) = self.input.strip_prefix(prefix) else {
+            return false;
+        };
+        let partial = partial.trim_start();
+        if partial.contains(char::is_whitespace) {
+            return false;
+        }
+        let names = names();
+        let (completed, matches) = complete_alias(partial, &names);
         self.status = Some(match matches.as_slice() {
-            [] => format!("No model alias starts with '{partial}'"),
+            [] => format!("No {kind} starts with '{partial}'"),
             [_] => "Enter to switch".to_string(),
             several => several.join("  "),
         });
-        self.input = format!("{MODEL_COMMAND_PREFIX}{completed}");
+        self.input = format!("{prefix}{completed}");
         self.character_index = self.input.chars().count();
         true
     }
