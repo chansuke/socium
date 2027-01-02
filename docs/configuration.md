@@ -172,6 +172,19 @@ Which `EFFORT` levels a model accepts, and how it maps the others, differs by
 model. Models whose names end in `-spot` need an account tier with access to
 [Spot](https://docs.fireworks.ai/serverless/serverless-modes).
 
+### Fireworks Nexus
+
+[Nexus Auto](https://docs.fireworks.ai/nexus/auto) picks a model for each turn.
+Nexus has its own [account and plan](https://docs.fireworks.ai/nexus/plans), and
+a Fireworks platform key does not work for it. Set `NEXUS_API_KEY` to a key from
+https://nexus.fireworks.ai/settings/api-keys, then uncomment the Nexus provider
+and model in [`models.toml.example`](../models.toml.example); the import does not
+add them.
+
+Nexus Auto uses Fireworks open models unless the Nexus account has a
+[Provider Key](https://docs.fireworks.ai/nexus/provider-keys) for Anthropic or
+OpenAI. Socium does not send those keys with a request.
+
 ### Wire formats
 
 On every wire, the `vision` feature marks a model that reads images: those a

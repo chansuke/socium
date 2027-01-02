@@ -1081,6 +1081,23 @@ context_window = 1000000
         );
         let model = registry.find("fw-glm").unwrap();
         assert!(model.features.effort && model.features.reasoning_content);
+
+        let text = format!(
+            "{}\n{}",
+            block("# [providers.nexus]"),
+            block("# [[models]]\n# alias = \"nexus\"")
+        );
+        let registry = ModelRegistry::from_toml(&text).unwrap();
+        let provider = registry.provider("nexus").unwrap();
+        assert_eq!(provider.wire, Wire::OpenAiChat);
+        assert_eq!(provider.api_key_env.as_deref(), Some("NEXUS_API_KEY"));
+        assert_eq!(
+            provider.session_header.as_ref().map(|name| name.as_str()),
+            Some("x-session-affinity")
+        );
+        let model = registry.find("nexus").unwrap();
+        assert_eq!(model.id, "auto");
+        assert!(model.features.effort && model.features.reasoning_content);
     }
 
     #[test]
