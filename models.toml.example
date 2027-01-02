@@ -71,6 +71,14 @@ api_key_env = "OPENAI_API_KEY"
 # api_key_env = "FIREWORKS_API_KEY"
 # session_header = "x-session-affinity"
 
+# Fireworks Nexus: https://nexus.fireworks.ai (API keys under Settings). It
+# has its own account and plan; a Fireworks platform key gets a 403.
+# [providers.nexus]
+# wire = "openai-chat"
+# base_url = "https://api.fireworks.ai/inference/v1"
+# api_key_env = "NEXUS_API_KEY"
+# session_header = "x-session-affinity"
+
 # Gemini API: https://aistudio.google.com/apikey (Google AI Studio).
 # base_url includes the API version. The key goes in x-goog-api-key;
 # OpenCode Zen serves the same wire at
@@ -197,3 +205,15 @@ max_output_tokens = 32000
 # context_window = 1048573
 # max_output_tokens = 32000
 # price = { input = 1.4, output = 4.4, cache_read = 0.26 }
+
+# Nexus Auto picks a model for each turn, so it has no single price. Window
+# from https://docs.fireworks.ai/nexus/harnesses/opencode, checked on
+# 2027-01-02. Uncomment with the provider.
+# [[models]]
+# alias = "nexus"
+# provider = "nexus"
+# id = "auto"
+# description = "Nexus Auto, picks a model for each turn"
+# features = ["effort", "reasoning_content"]
+# context_window = 1048575
+# max_output_tokens = 32000
