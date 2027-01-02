@@ -350,6 +350,26 @@ where
     )
 }
 
+/// [`save_json_file`] for a file in the user's state directory. Missing
+/// directories are created owner-only, since the gateway refuses to keep its
+/// own state in one that others can enter.
+pub fn save_user_json_file<T>(path: &Path, value: &T) -> io::Result<()>
+where
+    T: Serialize,
+{
+    if let Some(parent) = path.parent() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+    }
+    save_json_file(path, value)
+}
+
 /// Atomically replaces a private state file with `bytes`.
 pub(crate) fn save_state_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     prepare_state_path(path, true)?;

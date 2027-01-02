@@ -77,6 +77,13 @@ pub(crate) fn chrome_data_dirs(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<P
         .unwrap_or_default()
 }
 
+/// A file of the user's own choices, the same for every workspace:
+/// `$XDG_STATE_HOME/socium/<name>`, else `~/.local/state/socium/<name>`;
+/// `None` without either.
+pub fn user_state_path(name: &str) -> Option<PathBuf> {
+    Some(state_dir(&process_env)?.join(name))
+}
+
 fn state_dir(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let state_home = lookup("XDG_STATE_HOME")
         .map(PathBuf::from)
