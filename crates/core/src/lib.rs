@@ -1,6 +1,6 @@
 pub use crate::state::{
-    load_json_file as load_local_state, save_json_file as save_local_state, scratch_dir,
-    workspace_state_path,
+    load_json_file as load_local_state, save_json_file as save_local_state,
+    save_user_json_file as save_user_state, scratch_dir, workspace_state_path,
 };
 mod access;
 pub mod activity;
