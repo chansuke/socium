@@ -15,6 +15,7 @@
 #   export OLLAMA_API_KEY='...'      # https://ollama.com
 #   export OPENROUTER_API_KEY='...'  # https://openrouter.ai
 #   export FIREWORKS_API_KEY='...'   # https://app.fireworks.ai
+#   export NEXUS_API_KEY='...'       # https://nexus.fireworks.ai (separate account)
 source_env_if_exists ~/.config/socium/keys.env
 
 # Register other models in ~/.config/socium/models.toml
